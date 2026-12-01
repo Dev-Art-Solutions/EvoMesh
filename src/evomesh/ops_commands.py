@@ -576,6 +576,7 @@ class OperationsCommands:
         if action == "status":
             return _render_browser_status(await browser.status())
         if action == "start":
+            browser.chrome.hold(False)
             try:
                 result = await browser.chrome.start(parts[2] if len(parts) > 2 else "about:blank")
             except BrowserError as exc:
@@ -588,13 +589,20 @@ class OperationsCommands:
                 "(chrome://extensions, Developer mode, Load unpacked)."
             )
         if action == "stop":
+            # A human's stop is on purpose: browser.keep_running leaves it down.
+            browser.chrome.hold(True)
+            held = (
+                " It stays down until /browser start."
+                if environment.settings.browser.keep_running
+                else ""
+            )
             result = await browser.chrome.stop()
             if not result.get("stopped"):
-                return "The automation Chrome is not running."
+                return f"The automation Chrome is not running.{held}"
             forced = " (it had to be forced)" if result.get("forced") else ""
             return (
                 f"Stopped the automation Chrome, pid {result['pid']}{forced}. "
-                "Your own Chrome was not touched."
+                f"Your own Chrome was not touched.{held}"
             )
         if action == "grant" and len(parts) in (4, 5) and parts[3] in ("read", "interact"):
             if len(parts) == 5 and parts[4] != "user":
@@ -772,6 +780,11 @@ def _render_browser_status(status: dict[str, object]) -> str:
            None: "unknown (the profile has not been started yet)"}[installed]  # type: ignore[index]
     )
     lines.append(f"  extension connected: {'yes' if automation['extension_connected'] else 'no'}")
+    if automation.get("keep_running"):
+        lines.append(
+            "  kept running: "
+            + ("held down by /browser stop" if automation.get("held") else "yes")
+        )
     lines.append(f"your own Chrome sessions with the extension: {status['user_sessions']}")
     registered = host.get("registered")
     lines.append(

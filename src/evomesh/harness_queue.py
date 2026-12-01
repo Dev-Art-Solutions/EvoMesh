@@ -74,6 +74,9 @@ class HarnessJob:
     # Its answer goes to the human on the agent's line when it ends -- set
     # when the human's own wait for it ran out.
     to_human: bool = False
+    # The agent whose ask_agent stopped waiting for this answer: it goes to
+    # that agent when it ends, not into this job's own agent's inbox.
+    answer_to: str = ""
     status: JobStatus = JobStatus.QUEUED
     steps: int = 0
     # Whether a finished job should land in its agent's inbox as a message.

@@ -37,6 +37,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from evomesh.bdi import STILL_WORKING
 from evomesh.contracts import AgentDefinition, GoalStatus, Message
 from evomesh.events import Event, EventType
 from evomesh.goal_manager import GoalManager
@@ -468,7 +469,7 @@ class ManagerDesk:
         if self.report is None:
             return ""
         try:
-            return (
+            written = (
                 await self.report(
                     task.manager_id,
                     f"[task {task.id}] {task.agent_name} {verb} the work you gave it: "
@@ -476,12 +477,18 @@ class ManagerDesk:
                     "Write the message the human gets now: the result itself, in their "
                     f"language. If the report only describes the result, ask_agent "
                     f"{task.agent_name} for the actual result first. If it failed, say why "
-                    "and what you suggest.",
+                    "and what you suggest. Keep every FILE: line of the report as it is "
+                    "-- that is what hands the file to the human.",
                 )
             ).strip()
         except Exception:  # noqa: BLE001 - the raw report still goes out
             logger.exception("the manager could not write task %s's report", task.id)
             return ""
+        if written.startswith(STILL_WORKING):
+            # Not a report: the raw result goes out now instead, and the
+            # Manager's own late answer follows on its line.
+            return ""
+        return written
 
     async def _tell(self, task: TrackedTask, text: str) -> None:
         task.reported = True

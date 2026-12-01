@@ -16,7 +16,12 @@ from uuid import uuid4
 
 from evomesh.agent_templates import AgentTemplateRegistry
 from evomesh.agents import AgentRegistry, AgentRuntime, system_agent_definitions
-from evomesh.bdi import HARNESS_RESPOND_TIMEOUT_SECONDS, BDIBehavior, ReflectiveBehavior
+from evomesh.bdi import (
+    HARNESS_RESPOND_TIMEOUT_SECONDS,
+    MANAGER_RESPOND_TIMEOUT_SECONDS,
+    BDIBehavior,
+    ReflectiveBehavior,
+)
 from evomesh.behaviors import EvolverBehavior, default_behaviors
 from evomesh.blackboard import ArtifactRecord, Blackboard, WorldFact
 from evomesh.browser import (
@@ -26,7 +31,13 @@ from evomesh.browser import (
     PendingAction,
     build_browser_tool,
 )
-from evomesh.cognition import FILE_LINE, AgentBehavior, CycleOutcome, strip_reasoning
+from evomesh.cognition import (
+    FILE_LINE,
+    AgentBehavior,
+    CycleOutcome,
+    strip_reasoning,
+    with_file_lines,
+)
 from evomesh.cognitive_services import (
     CognitiveModelService,
     CognitiveServiceType,
@@ -80,7 +91,7 @@ from evomesh.knowledge import build_knowledge_tools
 from evomesh.loop_watchdog import LoopWatchdog
 from evomesh.mail_service import MailService, build_mail_tools
 from evomesh.mailer import Mailer
-from evomesh.manager import ManagerDesk, build_manager_tools
+from evomesh.manager import ManagerDesk, build_manager_tools, coordinates
 from evomesh.mcp_client import McpManager
 from evomesh.memory import AgentMemory, MemoryBudget, WorldContext
 from evomesh.messaging import MessageBus
@@ -189,6 +200,7 @@ class Environment:
         # ask path ask_agent uses.
         self.manager.report = self._make_ask_agent("manager-desk", wait_if_busy=True)
         self._browser_tasks: set[asyncio.Task[None]] = set()
+        self._browser_keeper: asyncio.Task[None] | None = None
         # learn_skill/patch_skill calls awaiting /learn approve|reject when
         # HarnessSettings.skill_write_approval is on. In-memory only, same
         # non-durability the harness queue's own jobs already accept.
@@ -1070,6 +1082,11 @@ class Environment:
             await self.announce("After the restart, check these by hand:\n" + unsettled)
         self.mail.start()
         self.data_collector.start()
+        if start_agent_loops and self.settings.browser.keep_running:
+            # Only a real mesh owns a desktop Chrome; tests start without loops.
+            self._browser_keeper = asyncio.create_task(
+                self.browser.keep_running(self.announce), name="evomesh-browser-keeper"
+            )
         if start_agent_loops:
             await self.start_all()
         await self.refresh_world()
@@ -1216,6 +1233,10 @@ class Environment:
             logger.info("shutdown: killed %s running child process(es)", killed)
         await shutdown_step("stopping the harness workers", self._stop_harness_workers())
         await shutdown_step("stopping the manager desk", self.manager.stop())
+        if self._browser_keeper is not None:
+            # The Chrome itself stays up across a restart; only the check stops.
+            self._browser_keeper.cancel()
+            self._browser_keeper = None
         # After the workers, not before: no in-flight harness job should
         # still be mid call_tool() on an MCP connection this is about to
         # close (see mcp_client.py's own docstring on why this matters --
@@ -1649,10 +1670,16 @@ class Environment:
                     )
                 )
                 # Past the asked agent's own reactive limit, so its "still
-                # working" answer arrives rather than a bare timeout.
-                reply = await self.bus.receive(
-                    reply_mailbox, wait_seconds=HARNESS_RESPOND_TIMEOUT_SECONDS + 30
+                # working" answer arrives rather than a bare timeout. A
+                # Manager's limit is the longer one: found live 2026-11-26,
+                # the desk's report waited 210 s on a Manager allowed 280 s
+                # and the report failed with TimeoutError.
+                limit = (
+                    MANAGER_RESPOND_TIMEOUT_SECONDS
+                    if target.manager
+                    else HARNESS_RESPOND_TIMEOUT_SECONDS
                 )
+                reply = await self.bus.receive(reply_mailbox, wait_seconds=limit + 30)
                 return self.resolve_files(target, reply.content)
             finally:
                 # One-shot: nothing else will ever address this mailbox
@@ -1940,6 +1967,9 @@ class Environment:
         if job.agent_id and job.to_human:
             await self._answer_late(job)
             return
+        if job.agent_id and job.answer_to:
+            await self._answer_asker(job)
+            return
         if not job.agent_id or not job.notify:
             return
         if job.result is not None:
@@ -1967,6 +1997,36 @@ class Environment:
             text = f"That did not finish: {job.detail}"
         await self.tell_human(agent.id, self.resolve_files(agent, text))
 
+    async def _answer_asker(self, job: HarnessJob) -> None:
+        """The answer another agent's ask_agent stopped waiting for. A
+        coordinator asked on a human's behalf, so the human gets it on that
+        coordinator's line; any other asker gets it as a note in its inbox
+        (broadcast: it informs and is never answered back, so no ping-pong)."""
+        try:
+            agent = self.registry.get(job.agent_id)
+            asker = self.registry.get(job.answer_to)
+        except KeyError:
+            return
+        if job.result is not None and job.result.outcome == "answered":
+            said = strip_reasoning(job.result.answer).strip()
+            text = said or "(it ended without an answer -- ask it again)"
+        elif job.result is not None:
+            text = f"it did not finish ({job.result.outcome}): {job.result.detail}"
+        else:
+            text = f"it did not finish: {job.detail}"
+        text = self.resolve_files(agent, text)
+        if coordinates(asker):
+            await self.tell_human(asker.id, f"{agent.name}, on what I asked it earlier:\n{text}")
+            return
+        await self.send_message(
+            Message(
+                sender_id=agent.id,
+                recipient_id=asker.id,
+                content=f"The answer to what you asked earlier: {text}",
+                metadata={"broadcast": True},
+            )
+        )
+
     def resolve_files(self, agent: AgentDefinition, text: str) -> str:
         """Each `FILE: <relative>` line made absolute against the agent that
         wrote it. Found live: a PDF another agent wrote was named under the
@@ -1980,7 +2040,7 @@ class Environment:
             resolved = path if path.is_absolute() else base / path
             return match.group(0)[: -len(raw)] + str(resolved)
 
-        return FILE_LINE.sub(resolve, text)
+        return with_file_lines(FILE_LINE.sub(resolve, text), base)
 
     def busy_with(self, agent_id: str) -> str | None:
         """What an agent is tied up with right now, or None: a long job of

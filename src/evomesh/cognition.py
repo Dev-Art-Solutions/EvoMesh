@@ -103,6 +103,43 @@ def extract_file_references(text: str) -> list[str]:
     ]
 
 
+# Spaces allowed (the live checkout is "Dev-art solutions"), so the match
+# ends at the first deliverable extension instead of at whitespace.
+_ABSOLUTE_PATH = re.compile(
+    r"(?:[A-Za-z]:[\\/]|/)[^\n\"'`<>|*?]*?"
+    r"\.(?:pdf|docx|xlsx|xlsm|csv|md|txt|json|html?)(?=[\s\"'`)\],;]|\.?$)",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def with_file_lines(text: str, root: Path) -> str:
+    """``text`` with a ``FILE:`` line added for each existing deliverable it
+    names by absolute path inside ``root`` without one. Found live
+    2026-11-28: the Marketing Auditor answered "PDF: D:\\...\\report.pdf",
+    and the human got a path on Telegram instead of the PDF. Only inside
+    the agent's own root, so naming a file never mails out anything else."""
+    named = {str(Path(found).resolve()).lower() for found in FILE_LINE.findall(text)}
+    try:
+        base = root.resolve()
+    except OSError:
+        return text
+    extra: list[str] = []
+    for match in _ABSOLUTE_PATH.finditer(text):
+        raw = match.group(0)
+        if not _path_is_a_known_deliverable(raw):
+            continue
+        try:
+            path = Path(raw).resolve()
+        except (OSError, ValueError):
+            continue
+        key = str(path).lower()
+        if key in named or not path.is_relative_to(base) or not path.is_file():
+            continue
+        named.add(key)
+        extra.append(f"FILE: {path}")
+    return f"{text.rstrip()}\n" + "\n".join(extra) if extra else text
+
+
 # Text files the harness `write`/`edit` tools could plausibly have produced,
 # plus the binary formats document_write actually generates (.docx/.pdf/
 # .xlsx/.xlsm) -- a real, requested deliverable, not the harness improvising

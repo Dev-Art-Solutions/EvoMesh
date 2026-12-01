@@ -9,6 +9,13 @@ All notable changes to EvoMesh are documented in this file.
 - `data_collector.plain_batch`: send through `/records/batch`, many records per write and settled per item, instead of one create per event; the collector limits writes per key (30 a minute by default), which one-per-request cannot keep up with. A 429 ends the round instead of spending it.
 - A plain create (no upsert-batch) stores the payload fields at the top of the Data Collector record and the rest of the envelope under `dc_event`, so the collector's dashboard shows columns; `dc_query` maps `payload.x` filters onto it.
 - `data-keeper` agent template: the one agent that records into the Data Collector what a human asks it to keep, and answers from it. It starts with no grant; the news-cache import can be attributed to it (`producers.news_agent`) instead of NewsWatcher.
+- `browser.keep_running`: the mesh starts the automation Chrome at boot and again whenever it has closed, so whatever runs inside it keeps working. `/browser stop` holds it down until `/browser start`; `/browser status` shows which.
+
+### Fixed
+
+- An answer that outran another agent's `ask_agent` now goes back to the agent that asked; for the Manager, that means to the human on its line. It used to land in the answering agent's own inbox and was lost, so the Manager kept saying the work was still running after it had finished.
+- The Manager's report on a finished task no longer times out: `ask_agent` waited 210 s on a Manager that may take 280 s. A "still working" reply is no longer passed on as the report.
+- A PDF or other deliverable that an answer names by absolute path inside the agent's own workspace now also gets a `FILE:` line, so Telegram sends the file instead of the path. Answers are also told to name a file a tool produced, not only one they wrote with `document_write`.
 
 ## [0.10.0-alpha.1] - 2026-11-24
 

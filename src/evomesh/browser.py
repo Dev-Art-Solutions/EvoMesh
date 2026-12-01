@@ -409,6 +409,24 @@ class ChromeManager:
     def session_file(self) -> Path:
         return self.state_dir / "session.json"
 
+    @property
+    def hold_file(self) -> Path:
+        """Present while a human has stopped the automation Chrome on
+        purpose: browser.keep_running leaves it down until /browser start.
+        A file, so the hold outlives a mesh restart."""
+        return self.state_dir / "hold"
+
+    @property
+    def held(self) -> bool:
+        return self.hold_file.exists()
+
+    def hold(self, on: bool) -> None:
+        if on:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self.hold_file.write_text(datetime.now(UTC).isoformat(), encoding="utf-8")
+        else:
+            self.hold_file.unlink(missing_ok=True)
+
     def chrome_path(self) -> Path | None:
         return find_chrome(self.settings.chrome_path)
 
@@ -754,6 +772,46 @@ class BrowserService:
         # own model's answer. Raises BrowserError when that model cannot see.
         self.vision: Callable[[AgentDefinition, bytes, str, str], Awaitable[str]] | None = None
 
+    # -- keeping it up ----------------------------------------------------
+
+    async def keep_once(self) -> dict[str, Any] | None:
+        """Start the automation Chrome when browser.keep_running wants it up
+        and it is not. The start's result when it started one, else None."""
+        if not self.settings.keep_running or self.chrome.held:
+            return None
+        if self.chrome.recorded_pid() or await asyncio.to_thread(self.chrome.find_running):
+            return None
+        result = await self.chrome.start()
+        return result if result.get("started") else None
+
+    async def keep_running(self, announce: Callable[[str], Awaitable[None]] | None = None) -> None:
+        """browser.keep_running's loop. Found live 2026-12-01: the
+        automation Chrome had closed, and the lead collector in it stood
+        still until a human noticed. One failed start is logged and retried
+        on the next check; the human hears of a start, and of the first
+        failure in a row only."""
+        failed = False
+        while True:
+            try:
+                started = await self.keep_once()
+            except BrowserError as exc:
+                if not failed and announce is not None:
+                    await announce(f"Could not start the automation Chrome: {exc.message}")
+                logger.warning("browser.keep_running: %s", exc.message)
+                failed = True
+            except Exception:  # noqa: BLE001 - the loop outlives one bad check
+                logger.exception("browser.keep_running check failed")
+            else:
+                failed = False
+                if started is not None:
+                    logger.info("browser.keep_running: started the automation Chrome")
+                    if announce is not None:
+                        await announce(
+                            f"The automation Chrome was not running; started it "
+                            f"again (pid {started['pid']})."
+                        )
+            await asyncio.sleep(max(5.0, self.settings.keep_running_check_seconds))
+
     # -- sessions ------------------------------------------------------
 
     def _bridge_for(self, session: str) -> BridgeInfo:
@@ -800,6 +858,8 @@ class BrowserService:
                 "profile": str(self.chrome.profile_dir),
                 "extension_installed": extension_in_profile(self.chrome.profile_dir),
                 "extension_connected": any(b.chrome_pid == pid for b in bridges) if pid else False,
+                "keep_running": self.settings.keep_running,
+                "held": self.chrome.held,
             },
             "user_sessions": sum(1 for b in bridges if not pid or b.chrome_pid != pid),
             "native_host": native_host_status(),

@@ -170,6 +170,9 @@ MANAGER_RESPOND_TIMEOUT_SECONDS = 280.0
 # hand; the answer itself follows on the agent's line (HarnessJob.to_human).
 HUMAN_ACK_SECONDS = 45.0
 HARNESS_RESPOND_POLL_SECONDS = 0.5
+# How every "not done yet, the answer follows" reply starts: what the
+# Manager's desk checks before passing a reply on as if it were the result.
+STILL_WORKING = "Still working on that"
 
 RECONSIDER_NO_INTENTION = "nothing committed yet"
 RECONSIDER_PLAN_DONE = "the plan finished"
@@ -1151,9 +1154,9 @@ class BDIBehavior:
             "'## Analysis' headers, no listing what you checked and ruled "
             "out) and do not pad a short fact into a structured writeup. "
             "Say the answer, plainly, the way you would say it out loud. If "
-            "you were asked for a document (a PDF, spreadsheet, etc.) and "
-            "created one with document_write, name it on its own line as "
-            f"exactly: FILE: <path> -- that is what hands it back."
+            "your answer hands back a file -- one you wrote with document_write "
+            "or one a tool produced (a PDF report, a spreadsheet) -- name each "
+            "on its own line as exactly: FILE: <path> -- that is what hands it back."
             f"{manager_hint}{skills_hint}{learn_hint}",
             agent_id=context.definition.id,
             root=Path(root),
@@ -1192,12 +1195,22 @@ class BDIBehavior:
                 # question and never reached the person who asked.
                 job.to_human = True
                 return (
-                    "Still working on that -- I will send the answer here as soon "
+                    f"{STILL_WORKING} -- I will send the answer here as soon "
                     "as it is done."
+                )
+            if message.metadata.get("reply_to"):
+                # Another agent's ask_agent: the answer goes back to it when
+                # it ends. Found live 2026-11-28: delivered into this agent's
+                # own inbox, it was "answered" again, to nobody, and the
+                # Manager told the human for hours that it was still working.
+                job.answer_to = message.sender_id
+                return (
+                    f"{STILL_WORKING} (harness job {job.number}) -- the answer will "
+                    "be sent to you when it is done; there is no need to ask again."
                 )
             job.notify = True
             return (
-                f"Still working on that (harness job {job.number}) -- ask again "
+                f"{STILL_WORKING} (harness job {job.number}) -- ask again "
                 "in a moment, or check /harness status."
             )
         if job.result is None:

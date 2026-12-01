@@ -430,6 +430,13 @@ class BrowserSettings(BaseModel):
     vision_timeout_seconds: float = 180.0
     # How long a human's /browser approve stays valid.
     confirmation_minutes: float = 15.0
+    # Keep the automation Chrome up: started with the mesh and again within
+    # keep_running_check_seconds whenever it is gone (closed, crashed, a
+    # reboot). Whatever lives in that profile -- an extension that collects
+    # leads, say -- then keeps working with nobody watching. A human's
+    # /browser stop holds it down until /browser start.
+    keep_running: bool = False
+    keep_running_check_seconds: float = 60.0
 
 
 class ScrapingSettings(BaseModel):
