@@ -53,6 +53,8 @@ from evomesh.progress import ProgressTracker
 from evomesh.rules import RuntimeEvent
 from evomesh.storage import SQLiteRepository
 
+# How a reply that is only a model failure starts (Environment ask_agent).
+MODEL_ERROR_PREFIX = "Model error for "
 logger = logging.getLogger(__name__)
 
 MAX_INBOX_HISTORY = 6
@@ -359,7 +361,7 @@ class AgentRuntime:
             except (ModelUnavailableError, RuntimeError, ValueError) as exc:
                 error = True
                 response = (
-                    f"Model error for {self.definition.provider}:"
+                    f"{MODEL_ERROR_PREFIX}{self.definition.provider}:"
                     f"{self.definition.model_name}: {exc}"
                 )
                 self.state.last_error = str(exc)

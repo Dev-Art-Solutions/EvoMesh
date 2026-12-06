@@ -32,6 +32,7 @@ import shlex
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -45,6 +46,7 @@ from evomesh.conversation import (
     DEFAULT_LANGUAGE,
     FAILED,
     LANGUAGE_NAMES,
+    ago,
     is_ack,
     say,
 )
@@ -111,6 +113,44 @@ def _goal_line(goal: Any) -> str:
     status = goal.status.value if hasattr(goal.status, "value") else str(goal.status)
     every = f" every {goal.interval_seconds}s" if goal.interval_seconds else ""
     return f"[{status}{every}]: {text[:120]}"
+
+
+# What an agent hands a human: the files task_status shows as made for a task.
+DELIVERABLES = frozenset(
+    {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".pptx", ".html", ".md", ".png", ".jpg", ".zip"}
+)
+SCAN_LIMIT = 5000
+# A task's files older than this are not sent when the desk first looks.
+FILES_LOOKBACK = timedelta(days=1)
+
+
+def made_since(root: Path, since: datetime, limit: int = 4) -> list[tuple[datetime, Path]]:
+    """Deliverables written under `root` since `since`, newest first. Found
+    live 2026-12-06: the audit's PDF had been on disk for 12 minutes, the
+    auditor was still busy (so ask_agent said "busy"), its goal still open,
+    and the Manager -- who cannot read the auditor's directory -- told the
+    human, again, that there was no PDF yet. The file is the fact."""
+    cutoff = since.timestamp()
+    found: list[tuple[float, Path]] = []
+    try:
+        for seen, path in enumerate(root.rglob("*")):
+            if seen > SCAN_LIMIT:
+                break
+            if path.suffix.lower() not in DELIVERABLES:
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_mtime < cutoff or not path.is_file():
+                continue
+            if path.suffix.lower() != ".pdf" and path.with_suffix(".pdf").exists():
+                continue  # report.html beside report.pdf: the PDF is the deliverable
+            found.append((stat.st_mtime, path))
+    except OSError:
+        return []
+    found.sort(reverse=True)
+    return [(datetime.fromtimestamp(at, UTC), path) for at, path in found[:limit]]
 
 
 def _stems(text: str) -> set[str]:
@@ -237,6 +277,8 @@ class TrackedTask(BaseModel):
     reported: bool = False
     # Its line in the request ledger (conversation.RequestLedger).
     request_id: str = ""
+    # Deliverables already sent to the human for it (ManagerDesk._send_files).
+    delivered: list[str] = Field(default_factory=list)
 
 
 @dataclass
@@ -281,6 +323,9 @@ class ManagerDesk:
         # manager_id -> True while a human's own message is being answered: the
         # only time a "work" command runs without approval. Set by the console.
         self.human_turn: dict[str, bool] = {}
+        # The human request each coordinator's running reply answers: what a
+        # task it hands out was made for (RequestLedger parent).
+        self.current_request: dict[str, str] = {}
         # /manager trust on: what changes access runs too when the human asked
         # -- the human's own choice, off by default, kept across restarts.
         self.trusted = False
@@ -398,6 +443,7 @@ class ManagerDesk:
                 agent=target.name,
                 asker=manager.name,
                 text=text,
+                parent=self.current_request.get(manager.id, ""),
                 kind="task",
             ).id,
         )
@@ -407,6 +453,21 @@ class ManagerDesk:
         if runtime is not None:
             runtime.wake()
         return tracked
+
+    def written_for_tasks(self, agent_id: str) -> list[tuple[datetime, Path]]:
+        """What this agent has written since it was handed a task still open:
+        the deliverable can be done while the agent is busy (made_since)."""
+        try:
+            agent = self.environment.registry.get(agent_id)
+        except KeyError:
+            return []
+        root = self.environment.default_harness_root(agent)
+        found: dict[Path, datetime] = {}
+        for task in self.tasks:
+            if task.agent_id == agent_id and task.status in ("running", "stalled"):
+                for at, path in made_since(root, task.created_at):
+                    found[path] = at
+        return sorted(((at, path) for path, at in found.items()), reverse=True)[:4]
 
     def tasks_for(self, manager_id: str) -> list[TrackedTask]:
         return [task for task in self.tasks if task.manager_id == manager_id]
@@ -455,6 +516,7 @@ class ManagerDesk:
         except KeyError:
             await self._close(task, "cancelled", "the agent or its goal no longer exists")
             return
+        await self._send_files(task, agent)
         if goal.status is GoalStatus.DONE:
             await self._close(task, "done", task.result or goal.last_error or "")
         elif goal.status is GoalStatus.FAILED:
@@ -477,6 +539,28 @@ class ManagerDesk:
                     why=task.result[:600],
                 ),
             )
+
+    async def _send_files(self, task: TrackedTask, agent: AgentDefinition) -> None:
+        """A file the agent wrote for the task goes to the human when it
+        appears -- by code, not when a model decides the work is done. Found
+        live 2026-12-06: the audit's PDF sat on disk for two hours while the
+        auditor kept working and the Manager, given the FILE line by three
+        tools, still told the human there was no PDF."""
+        since = max(task.created_at, datetime.now(UTC) - FILES_LOOKBACK)
+        root = self.environment.default_harness_root(agent)
+        fresh = [
+            path for _, path in made_since(root, since) if str(path) not in task.delivered
+        ]
+        if not fresh:
+            return
+        task.delivered += [str(path) for path in fresh]
+        await self._save()
+        files = "\n".join(f"FILE: {path}" for path in reversed(fresh))
+        self.environment.requests.progress(task.request_id, f"wrote {files}")
+        headline = say(
+            self._language(task), "task_file", agent=task.agent_name, request=task.request[:200]
+        )
+        await self._tell(task, f"📎 {headline}\n{files}")
 
     def _language(self, task: TrackedTask) -> str:
         try:
@@ -696,9 +780,16 @@ class ManagerDesk:
                 f"{item.description[:120]}"
             )
         handed, given = self._open_goals(manager_id)
+        asked_at = {task.goal_id: task.created_at for task in self.tasks_for(manager_id)}
         for agent, goal in handed:
             entries.append(("goal", f"{agent.id}:{goal.id}"))
             lines.append(f"{len(entries)}. {agent.name} {_goal_line(goal)}")
+            if (since := asked_at.get(goal.id)) is not None:
+                root = self.environment.default_harness_root(agent)
+                for at, path in made_since(root, since):
+                    lines.append(
+                        f"   made since it was asked ({ago(at, 'en')}): FILE: {path}"
+                    )
         for goal in given:
             entries.append(("goal", f"{manager_id}:{goal.id}"))
             lines.append(

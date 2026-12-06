@@ -39,6 +39,12 @@ async def _post_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -
     saw it, since the exception happens instead of a response existing. A
     dropped connection is at least as transient as a busy server; the same
     short backoff this function already uses for 503 applies here too.
+
+    Extended 2026-12-06 to retry a 500 once: Ollama answered one
+    /api/generate with a bare 500 while two agents shared its one model, the
+    calls either side of it succeeded, and the failed one reached the Manager
+    as "the audit stopped with a 500 error". A deterministic 500 costs one
+    extra request; a transient one no longer ends a reply.
     """
     attempts = 3
     transport_exc: httpx.TransportError | None = None
@@ -50,7 +56,8 @@ async def _post_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -
             if attempt < attempts - 1:
                 await asyncio.sleep(2.0 * (attempt + 1))
             continue
-        if response.status_code != 503 or attempt == attempts - 1:
+        retry = response.status_code == 503 or (response.status_code == 500 and attempt == 0)
+        if not retry or attempt == attempts - 1:
             return response
         await asyncio.sleep(2.0 * (attempt + 1))
     assert transport_exc is not None

@@ -155,3 +155,15 @@ async def test_a_transport_error_and_a_503_share_the_same_attempt_budget(
 
     assert response.status_code == 200
     assert client.calls == 3
+
+
+async def test_a_500_is_retried_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Found 2026-12-06: one bare 500 from Ollama, between calls that
+    succeeded, reached the human as "the audit stopped with a 500 error"."""
+    monkeypatch.setattr("evomesh.models.asyncio.sleep", _no_sleep)
+    passes = _FakeClient([500, 200])
+    assert (await _post_with_retry(passes, "http://x")).status_code == 200  # type: ignore[arg-type]
+    assert passes.calls == 2
+    stays = _FakeClient([500, 500, 200])
+    assert (await _post_with_retry(stays, "http://x")).status_code == 500  # type: ignore[arg-type]
+    assert stays.calls == 2, "once, not the whole budget"

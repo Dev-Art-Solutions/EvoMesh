@@ -63,7 +63,11 @@ for an agent's own standing work.
   REQUESTS and the late answers in your conversation, `task_status`, and the
   owner's own record (ask it to look it up -- `list_audits` for audits,
   `dc_query` through Data Keeper for anything stored). An agent being busy
-  is not evidence the result does not exist.
+  is not evidence the result does not exist. A `made since it was asked:
+  FILE: <path>` line under a task in `task_status` is the file that agent
+  wrote for it: when it is what was asked for (the audit's PDF), the work is
+  done even while the agent is still busy -- say so and hand it back with
+  that FILE line.
 - One message per item when they ask for that ("each in its own message"),
   or a progress note during long work: `message_human`, once per message.
   Your final answer is sent after them, so do not repeat what you sent.

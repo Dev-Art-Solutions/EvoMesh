@@ -55,7 +55,7 @@ from evomesh.contracts import (
 from evomesh.conversation import DEFAULT_LANGUAGE, RequestLedger, language_rule, say
 from evomesh.events import Event, EventBus, EventType
 from evomesh.goal_manager import GoalEvaluationContext, GoalManager, PreemptionPolicy
-from evomesh.harness_queue import HarnessGateway
+from evomesh.harness_queue import HarnessGateway, JobStatus
 from evomesh.memory import clip
 from evomesh.models import ModelUnavailableError
 from evomesh.procedural_learning import (
@@ -172,6 +172,18 @@ MANAGER_RESPOND_TIMEOUT_SECONDS = 280.0
 # Was 45 s: Iliya, 2026-12-06, wants to hear at once that the work started,
 # not wait out the checks first. A quick answer still comes as the one reply.
 HUMAN_ACK_SECONDS = 8.0
+# A reply -- to a human or to another agent's ask_agent -- is told to answer
+# with what it has after this many steps, and ends at REPLY_MAX_STEPS rather
+# than at harness.max_steps (300 here), which is sized for building things.
+# Work that takes longer is a goal (assign_task), not a reply. Found live
+# 2026-12-06: "is there an audit for X?" ran 104 steps while the audit itself
+# waited behind it.
+REPLY_ANSWER_BY_STEPS = 25
+REPLY_MAX_STEPS = 80
+# A plan step's job is told the same, later: found live the same day, the
+# audit's step had the finished report at step 21 and spent 60 more reading
+# a key its audit.json does not have.
+STEP_ANSWER_BY_STEPS = 40
 HARNESS_RESPOND_POLL_SECONDS = 0.5
 # How every "not done yet, the answer follows" reply starts: what the
 # Manager's desk checks before passing a reply on as if it were the result.
@@ -964,6 +976,17 @@ class BDIBehavior:
         # finishes, the step that asked for it is the one that consumes the
         # answer, and a finished job must not be mistaken for "no job yet".
         job = harness.job(step.job) if step.job else None
+        if job is not None and (
+            job.label != step.description or job.status is JobStatus.CANCELLED
+        ):
+            # Job numbers start again at 1 with every mesh start, so after a
+            # restart this number can name somebody else's job. And a job the
+            # stop cancelled has no answer: taken as one, "the mesh stopped
+            # while this job was running" became the step's result, the next
+            # step concluded the audit was unconfirmed, and the goal was
+            # blocked over a finished audit (2026-12-06). Run the step again.
+            step.job = 0
+            job = None
         if job is None:
             learn_hint = (
                 " If this took combining more than one tool in a way none of "
@@ -989,7 +1012,19 @@ class BDIBehavior:
                 # Somebody is waiting on a goal they asked for: ahead of the
                 # mesh's own background work.
                 urgent=_asked_for(context),
+                answer_by=STEP_ANSWER_BY_STEPS,
             )
+            if job.label != step.description:
+                # The queue hands back the job this agent already has open --
+                # here a reply someone is waiting on, not this step. Adopted,
+                # its answer ("no audit exists yet") became this step's result
+                # ("make the audit"). Wait for it to end and submit our own.
+                return StepResult(
+                    summary=f"waiting for harness job {job.number} ({job.label}) "
+                    f"to finish before: {step.description}",
+                    phase=AgentPhase.AWAITING_HARNESS,
+                    hold=True,
+                )
             step.job = job.number
             if job.open:
                 return StepResult(
@@ -1146,7 +1181,15 @@ class BDIBehavior:
                 "and the owner's own record (ask it to look it up, e.g. its list of "
                 "finished work, or dc_query through Data Keeper). An agent saying it is "
                 "still busy is not evidence the result does not exist. If two sources "
-                "disagree, say which says what -- never pick the convenient one."
+                "disagree, say which says what -- never pick the convenient one. "
+                "What your tools return now outranks what was said earlier, by you "
+                "included: an earlier answer of yours that a tool now contradicts was "
+                "wrong -- say so and correct it. A FILE line task_status or ask_agent "
+                "gives you for the thing that was asked (the report's PDF) means it is "
+                "done: hand it back with that FILE line."
+                # Found live 2026-12-06: task_status and two ask_agent answers
+                # named the audit's PDF and said "the work is done", and the
+                # Manager repeated its own earlier "it stopped with a 500 error".
             )
             ledger = context.service("requests")
             if isinstance(ledger, RequestLedger) and (
@@ -1205,6 +1248,8 @@ class BDIBehavior:
             # agent's own plan step) is still queued, though never ahead of
             # a job already running. See HarnessQueue's own priority order.
             priority=True,
+            answer_by=REPLY_ANSWER_BY_STEPS,
+            max_steps=REPLY_MAX_STEPS,
         )
         job.request_id = str(message.metadata.get("request_id") or "")
         elapsed = 0.0

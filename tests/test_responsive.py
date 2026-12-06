@@ -222,7 +222,7 @@ async def test_a_human_hears_it_is_in_hand_long_before_the_answer(
             context, Message(sender_id="human", recipient_id=definition.id, content="PDF")
         )
         assert time.monotonic() - started < 2
-        assert said.startswith("Still working on that -- I will send the answer here")
+        assert said.startswith("On it -- checking now. I will send the answer here")
         (job,) = queue.jobs.values()
         assert job.to_human and not job.notify, "its answer goes to the human, not the inbox"
     finally:

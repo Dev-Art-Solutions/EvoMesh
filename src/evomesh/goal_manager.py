@@ -300,10 +300,13 @@ class GoalManager:
         return goal.status is GoalStatus.BLOCKED and goal.blocked_reason == PAUSED
 
     def resume(self, goal: Goal, *, at: datetime | None = None) -> bool:
-        """Put a paused goal back on its schedule."""
-        if goal.status is not GoalStatus.BLOCKED or goal.blocked_reason != PAUSED:
+        """Put a paused goal back on its schedule -- or a blocked one: the
+        human decides the block was wrong (2026-12-06: an audit goal blocked
+        on "no confirmed PDF" with the PDF on disk had no way back)."""
+        if goal.status is not GoalStatus.BLOCKED:
             return False
         goal.blocked_reason = None
+        goal.last_error = None
         self.transition(goal, GoalStatus.RUNNABLE, at=at, human_override=True)
         self.refresh(at=at)
         return True

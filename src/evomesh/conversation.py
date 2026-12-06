@@ -40,6 +40,8 @@ CONVERSATION_FILE = "conversation.jsonl"
 REQUESTS_FILE = "requests.jsonl"
 # Turns kept in memory per agent (and read back from disk at first use).
 KEEP_TURNS = 200
+# Past this, a late answer always says which request it answers.
+LATE_CONTEXT_AFTER = timedelta(minutes=30)
 KEEP_REQUESTS = 1000
 DEFAULT_LANGUAGE = "en"
 LANGUAGE_NAMES = {"en": "English", "bg": "Bulgarian", "ru": "Russian"}
@@ -85,9 +87,11 @@ def language_rule(language: str) -> str:
 # -- what the mesh itself says on a conversation ------------------------------
 
 PHRASES: dict[str, dict[str, str]] = {
-    # The English lines are the ones the mesh always said, kept word for word.
+    # The English lines are the ones the mesh always said, kept word for word --
+    # except the acknowledgement: "Still working on that" was the first thing a
+    # human heard about a request, before any work had been said to start.
     "ack": {
-        "en": "Still working on that -- I will send the answer here as soon as it is done.",
+        "en": "On it -- checking now. I will send the answer here as soon as I have it.",
         "bg": "Започвам. Проверявам и ще ти пиша тук веднага щом имам отговор.",
     },
     "busy": {
@@ -137,6 +141,10 @@ PHRASES: dict[str, dict[str, str]] = {
         "bg": "{agent} не успя да приключи: {request}",
     },
     "task_stopped": {"en": "{agent} stopped: {request}", "bg": "{agent} спря: {request}"},
+    "task_file": {
+        "en": "{agent} wrote this for your task: {request}",
+        "bg": "{agent} подготви това по задачата ти: {request}",
+    },
     "task_stalled": {
         "en": "{agent} is stuck on your task: {request}\n{why}\nIt will try again on "
         "its own; say if I should drop it.",
@@ -271,6 +279,21 @@ class ConversationBook:
         except OSError:
             logger.exception("could not append to %s's conversation", slug)
         return turn
+
+    def needs_context(self, slug: str, request: Request, now: datetime | None = None) -> bool:
+        """Whether an answer to `request` must say what it answers: it is old,
+        or the conversation has moved on since. Found live 2026-12-06: the
+        Manager's very next message, five minutes on, opened with "About what
+        you asked 5 min ago" -- noise where nothing else had been said."""
+        now = now or datetime.now(UTC)
+        if now - request.opened_at > LATE_CONTEXT_AFTER:
+            return True
+        return any(
+            turn.at > request.opened_at + timedelta(seconds=2)
+            and turn.request != request.id
+            and turn.kind in ("human", "late", "answer")
+            for turn in self._load(slug)
+        )
 
     def turns(self, slug: str, limit: int = 16) -> list[Turn]:
         return list(self._load(slug)[-limit:])

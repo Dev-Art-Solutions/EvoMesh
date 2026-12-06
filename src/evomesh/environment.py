@@ -15,7 +15,12 @@ from typing import Any
 from uuid import uuid4
 
 from evomesh.agent_templates import AgentTemplateRegistry
-from evomesh.agents import AgentRegistry, AgentRuntime, system_agent_definitions
+from evomesh.agents import (
+    MODEL_ERROR_PREFIX,
+    AgentRegistry,
+    AgentRuntime,
+    system_agent_definitions,
+)
 from evomesh.bdi import (
     HARNESS_RESPOND_TIMEOUT_SECONDS,
     MANAGER_RESPOND_TIMEOUT_SECONDS,
@@ -62,6 +67,7 @@ from evomesh.conversation import (
     RequestLedger,
     ago,
     clip,
+    is_ack,
     say,
 )
 from evomesh.coordination import (
@@ -1673,6 +1679,8 @@ class Environment:
                 # and waited three and a half minutes, twice, while the human
                 # waited on the Manager. A busy agent cannot answer until its
                 # own work ends, so that is the answer, at once.
+                if written := self._written_answer(target, busy):
+                    return written
                 return (
                     f"{target.name} is busy and cannot answer until it finishes: "
                     f"{busy}. Tell the human that, or ask again later."
@@ -1724,6 +1732,21 @@ class Environment:
                     else HARNESS_RESPOND_TIMEOUT_SECONDS
                 )
                 reply = await self.bus.receive(reply_mailbox, wait_seconds=limit + 30)
+                said = reply.content.strip()
+                if said.startswith(MODEL_ERROR_PREFIX):
+                    # The model server failing to answer says nothing about
+                    # the work. Passed on bare, a 500 from Ollama became "the
+                    # audit stopped with a 500 error" (2026-12-06).
+                    return (
+                        f"No answer from {target.name}: its model server failed "
+                        f"({said[:200]}). That is about the model, not about "
+                        f"{target.name}'s work -- check task_status, or ask again "
+                        "in a minute."
+                    )
+                if is_ack(said) and (
+                    written := self._written_answer(target, "its current job")
+                ):
+                    return written
                 return self.resolve_files(target, reply.content)
             finally:
                 # One-shot: nothing else will ever address this mailbox
@@ -1733,6 +1756,21 @@ class Environment:
                     lending.cancel()
 
         return ask
+
+    def _written_answer(self, target: AgentDefinition, busy: str) -> str:
+        """An agent asked while busy that has already written files for the
+        task it was given: those, not "busy". Busy is not "not done" -- the
+        audit's PDF sat on disk for 15 minutes while "busy" told the Manager
+        to say there was none, and it did, twice (2026-12-06)."""
+        written = self.manager.written_for_tasks(target.id)
+        if not written:
+            return ""
+        files = "\n".join(f"FILE: {path} (written {ago(at, 'en')})" for at, path in written)
+        return (
+            f"{target.name} is still busy ({busy}), but since it was given its task "
+            f"it has already written:\n{files}\nIf that is what was asked for, the "
+            "work is done: say so and hand it back with those FILE lines."
+        )
 
     _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -1883,6 +1921,8 @@ class Environment:
             raise RuntimeError(f"Provider '{provider_name}' is not configured")
         session = HarnessSession(next_session_path(settings.session_path))
         job_num_ctx = self.resolve_num_ctx(provider_name, model, num_ctx_override)
+        if job.request_id and job.agent_id:
+            self.manager.current_request[job.agent_id] = job.request_id
         # A reading-only job gets read, grep and ls and nothing that acts.
         reading = job.reading_only
         acting = bool(job.agent_id) and not reading
@@ -1897,6 +1937,7 @@ class Environment:
             model=model,
             max_steps=job.max_steps if job.max_steps is not None else settings.max_steps,
             max_seconds=job.max_seconds if job.max_seconds is not None else settings.max_seconds,
+            answer_by=job.answer_by,
             transcript_chars=settings.transcript_chars_for_num_ctx(job_num_ctx),
             shell_allow=frozenset()
             if reading or not self._shell_allowed(job.agent_id)
@@ -2053,13 +2094,14 @@ class Environment:
         if request is not None:
             # A late answer says what it answers, and when that was asked: one
             # arriving days later with no context reads as a non sequitur.
-            header = say(
-                language,
-                "late_header",
-                when=ago(request.opened_at, language),
-                question=clip(request.text, 120),
-            )
-            text = f"{header}\n{text}"
+            if self.conversations.needs_context(agent.slug, request):
+                header = say(
+                    language,
+                    "late_header",
+                    when=ago(request.opened_at, language),
+                    question=clip(request.text, 120),
+                )
+                text = f"{header}\n{text}"
             self.requests.close(request.id, ANSWERED if answered else FAILED, text)
         await self.tell_human(agent.id, text, kind="late", request=job.request_id)
 
@@ -2106,10 +2148,15 @@ class Environment:
         request = self.requests.get(job.request_id)
         if request is not None:
             self.requests.close(request.id, ANSWERED if answered else FAILED, text)
-        if coordinates(asker):
+        parent = self.requests.get(request.parent) if request is not None else None
+        # Once the coordinator has answered the human, a late answer to a
+        # question it asked along the way is its own to use, not the human's:
+        # found live 2026-12-06, the human heard "the audit has started" and
+        # then, from the same bot, "there is no audit" -- the auditor's answer
+        # to the Manager's check before it assigned the audit.
+        if coordinates(asker) and (parent is None or parent.open):
             # What the human asked, not the coordinator's paraphrase of it:
             # that is what they will recognise, hours later.
-            parent = self.requests.get(request.parent) if request is not None else None
             asked = parent or request
             header = (
                 say(

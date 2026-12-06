@@ -149,6 +149,20 @@ EMPTY_ANSWER_NOTE = (
     "essential is missing."
 )
 
+# Said once, at HarnessRunner.answer_by, to a job somebody is waiting on for
+# an answer. Found live 2026-12-06: the Manager asked the Marketing Auditor
+# whether an audit of a site existed; nothing on the first list said so, and
+# the job searched the same three places for 104 steps and 13 minutes while
+# the audit the Manager then assigned waited behind it. "Not found" was the
+# answer from step 3.
+ANSWER_NOW_NOTE = (
+    "You are on step {step}, and somebody is waiting for this answer. Answer "
+    "now, from what your tools already returned. A search that found nothing "
+    "is an answer: say what you checked and that it is not there. If the work "
+    "itself is still running, say so and what happens next. Call another tool "
+    "only if the answer cannot be given without it."
+)
+
 # Said once, after `edit` has been denied twice in a row for text that does
 # not exist in the file at all (not just stale or mis-indented). Two of those
 # back to back is not bad luck -- it is the model composing `old` from what it
@@ -380,6 +394,9 @@ class HarnessRunner:
     num_ctx: int | None = None
     max_steps: int = 24
     max_seconds: float = 300.0
+    # A step after which a job someone is waiting on is told to answer with
+    # what it has (ANSWER_NOW_NOTE); 0 never says it.
+    answer_by: int = 0
     # What the model may be sent in one turn. The tools cap their own output;
     # this caps the pile of it, which is the part that grows without asking.
     transcript_chars: int = 12000
@@ -415,6 +432,7 @@ class HarnessRunner:
         last_call = ""
         repeats = 0
         nudged = False
+        answer_nudged = False
         empty_nudged = False
         fabrications = 0
         fabrication_nudged = False
@@ -451,6 +469,12 @@ class HarnessRunner:
                         role="user",
                         content=BUDGET_NOTE.format(step=step, limit=self.max_steps),
                     )
+                )
+            if self.answer_by and step > self.answer_by and not answer_nudged:
+                answer_nudged = True
+                self.session.record("answer-now", step=step)
+                messages.append(
+                    ChatMessage(role="user", content=ANSWER_NOW_NOTE.format(step=step))
                 )
             messages, size = compact(messages, self.transcript_chars)
             self.prompt_chars = max(self.prompt_chars, size)
@@ -869,6 +893,7 @@ def build_runner(
     num_ctx: int | None = None,
     max_steps: int = 24,
     max_seconds: float = 300.0,
+    answer_by: int = 0,
     transcript_chars: int = 12000,
     read_only: bool = True,
     allow_write: bool = False,
@@ -946,6 +971,7 @@ def build_runner(
         num_ctx=num_ctx,
         max_steps=max_steps,
         max_seconds=max_seconds,
+        answer_by=answer_by,
         transcript_chars=transcript_chars,
         system=SYSTEM if read_only else WRITE_SYSTEM,
         self_check_command=self_check_command if allow_write else "",

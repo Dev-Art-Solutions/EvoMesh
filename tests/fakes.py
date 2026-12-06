@@ -65,6 +65,7 @@ class FakeHarness(HarnessGateway):
         catalog: bool = True,
         reading_only: bool = False,
         urgent: bool = False,
+        answer_by: int = 0,
     ) -> HarnessJob:
         self.objectives.append(objective)
         self.labels.append(label)

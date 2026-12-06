@@ -80,7 +80,7 @@ def test_only_the_human_changes_the_language(tmp_path: Path) -> None:
 
 def test_system_lines_are_said_in_the_conversations_language() -> None:
     assert say("bg", "ack").startswith("Започвам")
-    assert say("en", "ack").startswith(bdi.STILL_WORKING)
+    assert say("en", "ack").startswith("On it -- checking now")
     assert say("ru", "ack") == say("en", "ack"), "no table entry: English, never a guess"
     assert is_ack(say("bg", "ack")) and is_ack(say("en", "ack"))
     assert is_ack(say("bg", "busy_queued", label="x", elapsed=""))
@@ -161,6 +161,7 @@ async def test_a_late_answer_names_the_question_and_when_and_is_remembered(
         request = environment.requests.open(
             agent_id=manager.id, agent="Manager", asker="human", text="одит на kremena"
         )
+        request.opened_at -= timedelta(hours=2)
         job = environment.harness_queue.submit("q", tmp_path, agent_id=manager.id)
         job.to_human = True
         job.request_id = request.id
@@ -169,7 +170,8 @@ async def test_a_late_answer_names_the_question_and_when_and_is_remembered(
         )
         await environment._deliver_harness(job)  # noqa: SLF001
         (said,) = heard
-        assert said.startswith("По въпроса ти от току-що („одит на kremena“):")
+        assert said.startswith("По въпроса ти от преди 2 ч")
+        assert "(„одит на kremena“):" in said
         assert said.endswith("Одитът е готов: 47%.")
         closed = environment.requests.get(request.id)
         assert closed is not None and closed.status == "answered"

@@ -57,6 +57,8 @@ class HarnessJob:
     # long as an open-ended mutation is allowed to.
     max_steps: int | None = None
     max_seconds: float | None = None
+    # See HarnessRunner.answer_by: set for a reply someone is waiting on.
+    answer_by: int = 0
     # What to call this job in a status line. Optional: an objective that is one
     # sentence needs no label, and one that is a page needs one.
     label: str = ""
@@ -232,6 +234,7 @@ class HarnessQueue:
         catalog: bool = True,
         reading_only: bool = False,
         urgent: bool = False,
+        answer_by: int = 0,
     ) -> HarnessJob:
         existing = self.open_job_for(agent_id)
         if existing is not None:
@@ -256,6 +259,7 @@ class HarnessQueue:
             catalog=catalog,
             reading_only=reading_only,
             urgent=urgent,
+            answer_by=answer_by,
         )
         self._next += 1
         self.jobs[job.number] = job
@@ -396,6 +400,7 @@ class HarnessGateway:
         catalog: bool = True,
         reading_only: bool = False,
         urgent: bool = False,
+        answer_by: int = 0,
     ) -> HarnessJob:
         return self.queue.submit(
             objective,
@@ -411,6 +416,7 @@ class HarnessGateway:
             catalog=catalog,
             reading_only=reading_only,
             urgent=urgent,
+            answer_by=answer_by,
         )
 
     def job(self, number: int) -> HarnessJob | None:

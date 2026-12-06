@@ -100,3 +100,14 @@ async def test_a_goal_can_be_reworded_in_place(tmp_path: Path) -> None:
     assert stored_goal.description == "Ask the tool for unseen ones"
     assert stored_goal.interval_seconds == 1800, "only the wording changes"
     await environment.stop()
+
+
+def test_a_blocked_goal_resumes_on_a_humans_word() -> None:
+    mind = MindState()
+    goal = mind.add_goal("Audit dev-smart.academy")
+    manager = GoalManager(mind)
+    manager.transition(goal, GoalStatus.BLOCKED)
+    goal.blocked_reason = goal.last_error = "no confirmed PDF"
+    assert manager.resume(goal)
+    assert goal.blocked_reason is None and goal.last_error is None
+    assert goal in manager.runnable_goals()
