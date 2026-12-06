@@ -313,3 +313,49 @@ async def test_a_file_written_for_a_task_goes_to_the_human_once(tmp_path: Path) 
         assert "report.pdf" in turns[-1].text, "the Manager can read it back"
     finally:
         await environment.stop()
+
+
+async def test_a_report_cut_off_by_a_restart_leaves_the_task_open(tmp_path: Path) -> None:
+    import asyncio
+
+    import pytest
+
+    environment = Environment(settings_for(tmp_path), {"ollama": MockProvider()})
+    await environment.start()
+    heard: list[str] = []
+
+    async def bot(text: str) -> None:
+        heard.append(text)
+
+    try:
+        manager = AgentDefinition(name="Manager", purpose="Route", manager=True)
+        auditor = AgentDefinition(name="Auditor", purpose="Audit")
+        await environment.register_agent(manager)
+        await environment.register_agent(auditor)
+        await environment.add_agent_notifier(manager.id, bot)
+        desk = environment.manager
+        task = await desk.assign(manager, "Auditor", "audit dev-smart")
+
+        async def stopped(manager_id: str, prompt: str) -> str:
+            raise asyncio.CancelledError
+
+        desk.report = stopped
+        with pytest.raises(asyncio.CancelledError):
+            await desk._close(task, "done", "59/100")  # noqa: SLF001
+        assert task.status == "running" and heard == [], "still to be reported"
+
+        async def written(manager_id: str, prompt: str) -> str:
+            return "Overall 59/100."
+
+        desk.report = written
+        await desk._close(task, "done", "59/100")  # noqa: SLF001
+        assert task.status == "done" and len(heard) == 1 and heard[0].endswith("Overall 59/100.")
+
+        # No report and no result: what it wrote for the task, not "nothing".
+        other = await desk.assign(manager, "Auditor", "audit kremena")
+        other.delivered = ["D:/audits/kremena/report.pdf"]
+        desk.report = None
+        await desk._close(other, "done", "")  # noqa: SLF001
+        assert heard[-1].endswith("FILE: D:/audits/kremena/report.pdf")
+    finally:
+        await environment.stop()

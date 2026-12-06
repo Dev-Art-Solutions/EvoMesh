@@ -320,6 +320,7 @@ class ManagerDesk:
         # its ask path; None in a bare desk, which then sends the raw report.
         self.report: Callable[[str, str], Awaitable[str]] | None = None
         self._checks: set[asyncio.Task[None]] = set()
+        self._closing: set[str] = set()
         # manager_id -> True while a human's own message is being answered: the
         # only time a "work" command runs without approval. Set by the console.
         self.human_turn: dict[str, bool] = {}
@@ -570,25 +571,38 @@ class ManagerDesk:
         return self.environment.conversations.language(manager.slug)
 
     async def _close(self, task: TrackedTask, status: str, result: str) -> None:
-        task.status = status
-        task.result = result
-        await self._save()
-        language = self._language(task)
-        icon = {"done": "✅", "failed": "❌"}.get(status, "◻")
-        verb = {"done": "finished", "failed": "could not finish"}.get(status, "stopped")
-        phrase = {"done": "task_done", "failed": "task_failed"}.get(status, "task_stopped")
-        body = (
-            await self._report(task, verb)
-            or result.strip()[:1500]
-            or say(language, "nothing_reported")
-        )
-        self.environment.requests.close(
-            task.request_id,
-            {"done": ANSWERED, "failed": FAILED}.get(status, CANCELLED),
-            body,
-        )
-        headline = say(language, phrase, agent=task.agent_name, request=task.request[:200])
-        await self._tell(task, f"{icon} {headline}\n\n{body}")
+        # Closed on disk only once the human has been told: saved first, a
+        # restart during the report (a model call, minutes) left the task
+        # "done", never reported and never re-checked (2026-12-06). While the
+        # report is written the task stays open, so the sweep must not start
+        # a second close.
+        if task.id in self._closing:
+            return
+        self._closing.add(task.id)
+        try:
+            task.result = result
+            language = self._language(task)
+            icon = {"done": "✅", "failed": "❌"}.get(status, "◻")
+            verb = {"done": "finished", "failed": "could not finish"}.get(status, "stopped")
+            phrase = {"done": "task_done", "failed": "task_failed"}.get(status, "task_stopped")
+            body = (
+                await self._report(task, verb)
+                or result.strip()[:1500]
+                # What it wrote for the task is a result too: "(it reported
+                # nothing)" closed an audit whose PDF the human already had.
+                or "\n".join(f"FILE: {path}" for path in task.delivered)
+                or say(language, "nothing_reported")
+            )
+            task.status = status
+            self.environment.requests.close(
+                task.request_id,
+                {"done": ANSWERED, "failed": FAILED}.get(status, CANCELLED),
+                body,
+            )
+            headline = say(language, phrase, agent=task.agent_name, request=task.request[:200])
+            await self._tell(task, f"{icon} {headline}\n\n{body}")
+        finally:
+            self._closing.discard(task.id)
 
     async def _report(self, task: TrackedTask, verb: str) -> str:
         """The Manager writes the message itself: an agent's closing summary
