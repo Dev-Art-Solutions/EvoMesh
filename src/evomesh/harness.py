@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shlex
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator
@@ -162,6 +163,56 @@ ANSWER_NOW_NOTE = (
     "itself is still running, say so and what happens next. Call another tool "
     "only if the answer cannot be given without it."
 )
+
+# Said once, when the answer gives a phone number or an email address that no
+# tool returned in this job. Found live 2026-12-06: lead-researcher read the
+# Google Maps phones of five Hoboken clinics four times over, then answered
+# with five other numbers and two emails it never saw -- the names, sites and
+# review counts were right, so nothing about the answer looked wrong. Contact
+# details are the one thing a lead list exists for, and a check is cheap:
+# code compares strings, no model judges anything (rule 6).
+UNSEEN_CONTACTS_NOTE = (
+    "Your answer gives contact details that no tool returned in this job: "
+    "{values}. Every phone number and email must be copied from a tool result "
+    "above, character for character. Rewrite the answer with only those; where "
+    "nothing was observed, say it is unknown."
+)
+UNSEEN_CONTACTS_FLAG = (
+    "[unverified: {values} appear in no tool result of this job -- check them "
+    "before using them]"
+)
+
+EMAIL_PATTERN = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+PHONE_PATTERN = re.compile(r"\+?\d[\d ().-]{7,}\d")
+DATE_PATTERN = re.compile(r"\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{4}")
+
+
+def _phone_key(text: str) -> str:
+    if DATE_PATTERN.match(text.strip()):
+        return ""  # "2026-12-06 16" is ten digits, and a date
+    digits = re.sub(r"\D", "", text)
+    # 10-15 digits is a phone; shorter is a zip or a count, longer an id.
+    return digits[-10:] if 10 <= len(digits) <= 15 else ""
+
+
+def unseen_contacts(answer: str, observed: Iterable[str]) -> list[str]:
+    """Phone numbers and emails in ``answer`` that appear in none of ``observed``.
+
+    Phones compare on their last ten digits, so +1 201-533-0000 matches
+    "+12015330000"; emails compare case-insensitively."""
+    text = "\n".join(observed)
+    emails = {match.lower() for match in EMAIL_PATTERN.findall(text)}
+    phones = {key for match in PHONE_PATTERN.findall(text) if (key := _phone_key(match))}
+    missing: list[str] = []
+    for email in EMAIL_PATTERN.findall(answer):
+        if email.lower() not in emails and email not in missing:
+            missing.append(email)
+    for match in PHONE_PATTERN.findall(answer):
+        key = _phone_key(match)
+        if key and key not in phones and match.strip() not in missing:
+            missing.append(match.strip())
+    return missing
+
 
 # Said once, after `edit` has been denied twice in a row for text that does
 # not exist in the file at all (not just stale or mis-indented). Two of those
@@ -436,6 +487,10 @@ class HarnessRunner:
         empty_nudged = False
         fabrications = 0
         fabrication_nudged = False
+        contacts_nudged = False
+        # Everything a tool returned, kept apart from `seen` (which a write
+        # clears) because a phone read before an edit was still observed.
+        observed: list[str] = [task]
         seen: dict[str, str] = {}
         self.tool_chars = 0
         self.prompt_chars = 0
@@ -521,6 +576,23 @@ class HarnessRunner:
                     messages.append(ChatMessage(role="user", content=EMPTY_ANSWER_NOTE))
                     continue
                 answer = turn.text
+                unseen = unseen_contacts(answer, observed) if calls_made else []
+                if unseen and not contacts_nudged and step < self.max_steps:
+                    contacts_nudged = True
+                    self.session.record("unseen-contacts", step=step, values=unseen)
+                    messages.append(ChatMessage(role="assistant", content=answer))
+                    messages.append(
+                        ChatMessage(
+                            role="user",
+                            content=UNSEEN_CONTACTS_NOTE.format(values=", ".join(unseen)),
+                        )
+                    )
+                    continue
+                if unseen:
+                    self.session.record("unseen-contacts", step=step, values=unseen)
+                    answer = (
+                        f"{answer}\n\n{UNSEEN_CONTACTS_FLAG.format(values=', '.join(unseen))}"
+                    )
                 if self._self_check_failed:
                     detail = self._self_check_last_output or "(no output)"
                     answer = (
@@ -593,6 +665,7 @@ class HarnessRunner:
                         # whose path this write actually touched.
                         seen.clear()
                     seen[key] = result
+                    observed.append(result)
                     self.tool_chars += len(result)
                 last_call = key
                 calls_made += 1
