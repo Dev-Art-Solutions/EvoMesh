@@ -4,10 +4,16 @@ All notable changes to EvoMesh are documented in this file.
 
 ## [Unreleased]
 
+## [0.11.0-alpha.1] - 2026-12-06
+
+Agents that remember what you asked them and what they told you, answer within seconds in your own language, and say what a late answer is about -- plus agents that collect leads, audit websites and keep what you ask them to keep in your Data Collector.
+
 ### Added
 
 - `data_collector.plain_batch`: send through `/records/batch`, many records per write and settled per item, instead of one create per event; the collector limits writes per key (30 a minute by default), which one-per-request cannot keep up with. A 429 ends the round instead of spending it.
 - A plain create (no upsert-batch) stores the payload fields at the top of the Data Collector record and the rest of the envelope under `dc_event`, so the collector's dashboard shows columns; `dc_query` maps `payload.x` filters onto it.
+- `lead-researcher` agent template: runs and manages collection campaigns in a local EvoMesh-LeadCollector over MCP -- any place and kind of business, beside the campaigns already running -- reports on them, pauses, resumes and stops them, and starts EvoMesh's own Chrome when the collector's browser worker is not checked in.
+- `marketing-auditor` agent template: orders LeadCollector's branded Marketing Audit Reports (PDF) for businesses a human names or describes, or for any website, follows them to the end and reports the overall and category scores, the main gaps, what was not checked, and the PDF.
 - `data-keeper` agent template: the one agent that records into the Data Collector what a human asks it to keep, and answers from it. It starts with no grant; the news-cache import can be attributed to it (`producers.news_agent`) instead of NewsWatcher.
 - **Every conversation and every request is kept.** Each agent's conversation with its human is written to `workspace/agents/<slug>/conversation.jsonl` (the human's messages, the answers, the "I'm on it", the late answers and notes) and survives restarts; the agent reads it back, dated. Every request -- a human's to any agent, and every question or task one agent passes to another, with its parent -- goes to `workspace/requests.jsonl` with its progress and how it ended. The Manager sees its requests in every answer and in `task_status`; `/requests [agent] [n]` shows them.
 - **The conversation's language is the human's.** Detected from what they write (a bare link or "ok" changes nothing) and changed only by them; agents are told to keep it even when a tool or another agent answered in another language, questions the Manager passes on carry it, and the mesh's own lines (acknowledgements, late-answer headers, failures, task reports) are said in it -- Bulgarian and English for now.
@@ -19,6 +25,8 @@ All notable changes to EvoMesh are documented in this file.
 
 ### Fixed
 
+- A reactive agent now works a goal another agent assigned it. `assign_task` left the goal runnable with zero cycles: a reactive agent never cycled, and priority 8 ranked the goal behind the agent's own standing work. It now cycles when its next goal was requested by someone else, and `assign_task` uses priority 2, like a delegation.
+- Installing an agent template that already lives in `agent-templates/` no longer deletes it: the in-place install copied the directory onto itself after removing it.
 - An answer that outran another agent's `ask_agent` now goes back to the agent that asked; for the Manager, that means to the human on its line. It used to land in the answering agent's own inbox and was lost, so the Manager kept saying the work was still running after it had finished.
 - The Manager's report on a finished task no longer times out: `ask_agent` waited 210 s on a Manager that may take 280 s. A "still working" reply is no longer passed on as the report.
 - A tool that raises `KeyError` (a misspelt agent name in `mesh_command "/goals DataKeeper"`) answers with a refusal the model can fix instead of ending the whole job; agent names match without spaces, hyphens or case ("DataKeeper" is "Data Keeper").
