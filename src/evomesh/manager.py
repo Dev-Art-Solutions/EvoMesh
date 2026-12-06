@@ -1071,6 +1071,12 @@ class ManagerDesk:
                 parts.append(f"skills: {', '.join(agent.skills)}")
             if agent.tools:
                 parts.append(f"tools: {', '.join(agent.tools)}")
+            # An agent's own MCP servers are often its whole job (lead-researcher's
+            # tools all come from `leadcollector`); without them in the roster the
+            # Manager saw an agent with no tools and routed leads to the Crawler.
+            servers = [server.name for server in agent.mcp_servers]
+            if servers:
+                parts.append(f"mcp: {', '.join(servers)}")
             if agent.browser is not None:
                 parts.append(f"browser: {agent.browser.level}")
             if goals:

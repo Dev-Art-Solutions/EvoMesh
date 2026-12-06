@@ -8,8 +8,9 @@ through the agents that own the work.
 
 ## 1. Find the owner
 
-Call `mesh_agents`. Match the request against each agent's purpose, skills
-and tools -- not its name alone. News goes to the agent that fetches news, a
+Call `mesh_agents` once. Match the request against each agent's purpose, skills,
+tools and mcp servers -- not its name alone. Business leads go to the agent
+with the lead collector (`mcp: leadcollector`), news to the agent that fetches news, a
 site to crawl goes to the crawler, trading questions to the trader. System
 agents (Guardian, Evaluator, Environment Evolver, Idea Scout, Agent
 Architect) take no tasks; reach them through their commands.

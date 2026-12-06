@@ -9,7 +9,7 @@ import pytest
 
 from evomesh.config import EvolutionSettings, HarnessSettings, RuntimeSettings, Settings
 from evomesh.console import ConsoleChannel
-from evomesh.contracts import AgentDefinition, GoalStatus
+from evomesh.contracts import AgentDefinition, GoalStatus, McpServerConfig
 from evomesh.environment import Environment
 from evomesh.events import Event, EventType
 from evomesh.goal_manager import GoalManager
@@ -89,6 +89,26 @@ async def test_only_a_manager_gets_the_manager_tools(tmp_path: Path) -> None:
         roster = await tools(environment, manager)["mesh_agents"].run(None, {})  # type: ignore[attr-defined]
         assert "## Crawler" in roster and "Crawl sites" in roster
         assert "## Manager" not in roster, "it is not its own colleague"
+    finally:
+        await environment.stop()
+
+
+async def test_the_roster_names_an_agents_own_mcp_servers(tmp_path: Path) -> None:
+    # Found live: lead-researcher's tools all come from its `leadcollector`
+    # server, the roster showed none, and the Manager sent a leads request
+    # to the Crawler instead.
+    environment, manager, _crawler = await mesh(tmp_path)
+    try:
+        researcher = AgentDefinition(
+            name="lead-researcher",
+            purpose="Research businesses",
+            mcp_servers=[McpServerConfig(name="leadcollector", command="node")],
+        )
+        await environment.register_agent(researcher)
+        roster = await tools(environment, manager)["mesh_agents"].run(None, {})  # type: ignore[attr-defined]
+        section = roster.split("## lead-researcher", 1)[1].split("##", 1)[0]
+        assert "mcp: leadcollector" in section
+        assert "mcp:" not in roster.split("## Crawler", 1)[1].split("##", 1)[0]
     finally:
         await environment.stop()
 
