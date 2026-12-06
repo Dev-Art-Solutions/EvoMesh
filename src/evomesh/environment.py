@@ -266,6 +266,7 @@ class Environment:
         self.events.subscribe(EventType.TASK_FAILED, self._fail_delegated_work)
         self.runtimes: dict[str, AgentRuntime] = {}
         self.harness_queue = HarnessQueue(settings.harness.max_queue)
+        self.harness_queue.names = self._agent_name
         self.harness_workers: list[HarnessWorker] = []
         # What each finished job actually wrote, keyed by job number. Held here
         # rather than re-read from the JSONL: the record of a generation must not
@@ -1221,6 +1222,9 @@ class Environment:
         ):
             evolver.mind.add_goal(objective, priority=2)
 
+    def _agent_name(self, agent_id: str) -> str:
+        return self.registry.get(agent_id).name if self._has(agent_id) else ""
+
     def _has(self, agent_id: str) -> bool:
         try:
             self.registry.get(agent_id)
@@ -1674,6 +1678,22 @@ class Environment:
                 # look silly. Refused before the round-trip, not after a
                 # timeout.
                 raise ValueError("an agent cannot ask itself")
+            pending = self.harness.open_job_for(target.id)
+            if pending is not None and pending.answer_to == sender_id:
+                # Found live 2026-12-06: while lead-researcher worked on the
+                # Manager's question, the Manager asked seven more times in
+                # nine minutes; each went to its tool-less reply path, which
+                # had no data and invented a status ("still running, 0
+                # cycles"). The asker's earlier question is still being
+                # worked on, so that is the answer, without a model.
+                minutes = int((now_utc() - pending.created_at).total_seconds() // 60)
+                return (
+                    f"{target.name} is still working on your earlier question "
+                    f"(job {pending.number}, {minutes} min so far, step {pending.steps}): "
+                    f"{clip(pending.label or pending.objective, 160)}. Its answer comes "
+                    "to you when it is done -- asking again gets no new answer. "
+                    "Tell the human it is in progress."
+                )
             if not wait_if_busy and (busy := self.busy_with(target.id)):
                 # Found live: a Manager asked a busy agent "how far are you?"
                 # and waited three and a half minutes, twice, while the human

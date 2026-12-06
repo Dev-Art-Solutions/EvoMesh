@@ -62,6 +62,11 @@ class HarnessJob:
     # What to call this job in a status line. Optional: an objective that is one
     # sentence needs no label, and one that is a page needs one.
     label: str = ""
+    # Who submitted it, by name, for status lines. Found live 2026-12-06: the
+    # Manager read "job 2 [b855bcf4-...] running" on /agents, took the agent's
+    # id for a LeadCollector job id, and sent lead-researcher after it --
+    # twenty get_collection_status calls for a job that never existed.
+    agent_name: str = ""
     # A human waiting on an actual reply -- a reactive chat message, not an
     # agent's own background plan step or the Evolver's pipeline -- goes to
     # the front of whatever is still *queued* the moment it arrives (see
@@ -141,7 +146,7 @@ class HarnessJob:
         return chosen[:100] + ("..." if len(chosen) > 100 else "")
 
     def describe(self) -> str:
-        who = self.agent_id or "console"
+        who = self.agent_name or self.agent_id or "console"
         if self.status is JobStatus.RUNNING:
             return f"job {self.number} [{who}] running: {self.title}"
         if self.status is JobStatus.DONE and self.result is not None:
@@ -175,6 +180,9 @@ class HarnessQueue:
     def __init__(self, max_queue: int = 8, retain_finished: int = 200) -> None:
         self.max_queue = max_queue
         self.retain_finished = retain_finished
+        # Turns an agent id into its name for status lines (HarnessJob.agent_name);
+        # the Environment sets it, a bare queue prints ids.
+        self.names: Callable[[str], str] | None = None
         self.jobs: dict[int, HarnessJob] = {}
         # Two separate lines, not one queue read in priority order: the old
         # single PriorityQueue only changed *order*, so a human's reactive
@@ -260,6 +268,7 @@ class HarnessQueue:
             reading_only=reading_only,
             urgent=urgent,
             answer_by=answer_by,
+            agent_name=self.names(agent_id) if self.names and agent_id else "",
         )
         self._next += 1
         self.jobs[job.number] = job
