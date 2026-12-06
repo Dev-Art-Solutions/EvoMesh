@@ -138,6 +138,11 @@ async def test_an_answer_the_manager_no_longer_needs_stays_with_it(tmp_path: Pat
         asked = environment.requests.open(
             agent_id=auditor.id, agent="Auditor", asker="Manager", text="any?", parent=human.id
         )
+        # The audit the Manager then assigned: the desk reports that one.
+        environment.requests.open(
+            agent_id=auditor.id, agent="Auditor", asker="Manager", text="audit dev-smart",
+            parent=human.id, kind="task",
+        )
         environment.requests.close(human.id, "answered", "The audit has started.")
         job = environment.harness_queue.submit("q", tmp_path, agent_id=auditor.id)
         job.notify, job.answer_to, job.request_id = False, manager.id, asked.id

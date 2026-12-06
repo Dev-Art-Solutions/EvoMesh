@@ -484,6 +484,15 @@ class RequestLedger:
             {"at": self._now(), "event": "close", "id": request_id, "status": status, "text": text}
         )
 
+    def handed_over(self, request_id: str) -> bool:
+        """Whether work was assigned as a task for this request -- the desk
+        then reports its outcome, so a side question's late answer is stale."""
+        self._load()
+        return any(
+            request.parent == request_id and request.kind == "task"
+            for request in self.requests.values()
+        )
+
     def latest(self, limit: int = 20) -> list[Request]:
         self._load()
         return list(self.requests.values())[-limit:]

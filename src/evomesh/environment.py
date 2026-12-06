@@ -2154,7 +2154,13 @@ class Environment:
         # found live 2026-12-06, the human heard "the audit has started" and
         # then, from the same bot, "there is no audit" -- the auditor's answer
         # to the Manager's check before it assigned the audit.
-        if coordinates(asker) and (parent is None or parent.open):
+        # That case is told apart by the assigned task, not by the closing:
+        # found live the same day, the Manager closed a leads request with
+        # "I'll send the list as soon as lead-researcher finishes", and the
+        # list arrived three minutes later and went only to its inbox.
+        if coordinates(asker) and (
+            parent is None or parent.open or not self.requests.handed_over(parent.id)
+        ):
             # What the human asked, not the coordinator's paraphrase of it:
             # that is what they will recognise, hours later.
             asked = parent or request

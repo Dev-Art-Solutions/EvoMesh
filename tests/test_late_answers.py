@@ -131,6 +131,60 @@ async def test_a_managers_late_answer_goes_to_the_human_with_the_file(tmp_path: 
         await environment.stop()
 
 
+async def test_a_late_answer_after_the_managers_promise_still_reaches_the_human(
+    tmp_path: Path,
+) -> None:
+    # Found live 2026-12-06: the Manager closed a leads request with "I'll
+    # send the list as soon as lead-researcher finishes"; the list came three
+    # minutes later and went only to the Manager's inbox. Once a task was
+    # assigned for the request, though, the desk reports and a side answer
+    # stays the Manager's own.
+    environment = Environment(settings_for(tmp_path), {"ollama": MockProvider()})
+    await environment.start()
+    heard: list[str] = []
+
+    async def bot(text: str) -> None:
+        heard.append(text)
+
+    try:
+        manager = AgentDefinition(name="Manager", purpose="Route", manager=True)
+        researcher = AgentDefinition(name="lead-researcher", purpose="Leads")
+        await environment.register_agent(manager)
+        await environment.register_agent(researcher)
+        await environment.add_agent_notifier(manager.id, bot)
+        ledger = environment.requests
+
+        async def late_answer(handed: bool) -> None:
+            human = ledger.open(
+                agent_id=manager.id, agent="Manager", asker="human", text="5 PT leads"
+            )
+            asked = ledger.open(
+                agent_id=researcher.id, agent="lead-researcher", asker="Manager",
+                text="5 PT leads?", parent=human.id,
+            )
+            if handed:
+                ledger.open(
+                    agent_id=researcher.id, agent="lead-researcher", asker="Manager",
+                    text="collect PT leads", parent=human.id, kind="task",
+                )
+            ledger.close(human.id, "answered", "I'll send the list when it is done.")
+            job = environment.harness_queue.submit("q", tmp_path, agent_id=researcher.id)
+            job.notify = False
+            job.answer_to = manager.id
+            job.request_id = asked.id
+            environment.harness_queue.finish(
+                job, HarnessResult(outcome="answered", answer="Orlando PT: +12018760001")
+            )
+            await environment._deliver_harness(job)  # noqa: SLF001
+
+        await late_answer(handed=False)
+        assert len(heard) == 1 and "Orlando PT: +12018760001" in heard[0]
+        await late_answer(handed=True)
+        assert len(heard) == 1, "the desk reports an assigned task; the side answer is not"
+    finally:
+        await environment.stop()
+
+
 async def test_a_plain_agents_late_answer_is_a_note_it_does_not_answer(
     tmp_path: Path,
 ) -> None:
