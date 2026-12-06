@@ -2172,3 +2172,9 @@ class ToolRegistry:
             # A malformed argument is the model's to fix, so it comes back as a
             # result. An OSError is the host's and is left to end the job.
             return f"DENIED: {name} could not use those arguments: {exc}"
+        except LookupError as exc:
+            # A name that is not there (an agent, a goal, a key) is the same:
+            # the model's to fix. Found live 2026-12-05: mesh_command
+            # "/goals DataKeeper" raised KeyError and ended the Manager's whole
+            # job, and the human got "That did not finish: KeyError".
+            return f"DENIED: {name} found nothing called {exc}. Check the name and try again."

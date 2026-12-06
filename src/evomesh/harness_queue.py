@@ -77,6 +77,12 @@ class HarnessJob:
     # The agent whose ask_agent stopped waiting for this answer: it goes to
     # that agent when it ends, not into this job's own agent's inbox.
     answer_to: str = ""
+    # The request (conversation.RequestLedger) this job answers: what a late
+    # answer names, and what it closes.
+    request_id: str = ""
+    # Human messages that arrived while this job held its agent: answered,
+    # in order, once it ends (Environment._take_follow_ups).
+    follow_ups: list[Any] = field(default_factory=list)
     status: JobStatus = JobStatus.QUEUED
     steps: int = 0
     # Whether a finished job should land in its agent's inbox as a message.

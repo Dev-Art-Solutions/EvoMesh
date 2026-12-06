@@ -313,6 +313,8 @@ class FakeTelegramFiles:
             payload = json.loads(request.content or b"{}")
             self.sent.append(payload)
             return self._ok({"message_id": len(self.sent)})
+        if method == "sendChatAction":
+            return self._ok(True)
         if method == "sendDocument":
             self.documents.append({"chat_id": request.url.params.get("chat_id")})
             return self._ok({"message_id": 1})

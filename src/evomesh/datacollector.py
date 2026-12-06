@@ -175,11 +175,30 @@ def flat_filter(value: Any) -> Any:
     out = {key: flat_filter(inner) for key, inner in value.items()}
     field_name = out.get("field")
     if isinstance(field_name, str):
-        if field_name.startswith("payload."):
-            out["field"] = field_name.removeprefix("payload.")
+        if field_name.startswith(("payload.", "data.")):
+            # "data." is how a query answer shows the record, so a model
+            # copies it from there.
+            out["field"] = field_name.split(".", 1)[1]
         elif field_name.split(".")[0] in ENVELOPE_KEYS:
             out["field"] = f"{ENVELOPE_FIELD}.{field_name}"
     return out
+
+
+# A query answer is read by a model with a few thousand characters to spare.
+# A marketing audit record carries its PDF as ~540K of base64, so the first
+# record alone filled the whole answer and the scores never reached the agent.
+LONG_VALUE_CHARS = 600
+
+
+def compact_records(value: Any) -> Any:
+    """The answer with every very long string replaced by its size."""
+    if isinstance(value, dict):
+        return {key: compact_records(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [compact_records(inner) for inner in value]
+    if isinstance(value, str) and len(value) > LONG_VALUE_CHARS:
+        return f"[{len(value)} chars, not shown]"
+    return value
 
 
 ENVELOPE_KEYS = frozenset(
@@ -607,20 +626,48 @@ class DataCollector:
             raise EventRefused("the Data Collector is not configured")
         collection = self.settings.collections.get(entity_type)
         if not collection:
-            raise EventRefused(f"no collection mapped for '{entity_type}'")
+            # Named, so the next call can be right: found live 2026-12-05,
+            # Data Keeper guessed nine entity types for marketing audits and
+            # told the human there were none.
+            raise EventRefused(
+                f"no collection mapped for '{entity_type}'. The entity types there are: "
+                + ", ".join(sorted(self.settings.collections))
+            )
         body: dict[str, Any] = {"limit": max(1, min(50, limit))}
         if filter_:
             body["filter"] = flat_filter(filter_)
         async with self._client() as client:
             try:
                 response = await client.post(f"collections/{collection}/records/search", json=body)
+                if response.status_code in (400, 422) and filter_:
+                    fields = await self._searchable(client, collection)
+                    raise EventRefused(
+                        f"Data Collector answered HTTP {response.status_code}: "
+                        f"{response.text[:300]}\n"
+                        + (
+                            f"Filterable fields of {entity_type}: {', '.join(fields)}. "
+                            if fields
+                            else ""
+                        )
+                        + 'Only exact matches work (op "eq", the whole value); there is no '
+                        "partial or case-insensitive text search. To find something by part "
+                        "of its name, leave the filter out: records come newest first."
+                    )
             except httpx.HTTPError as exc:
                 raise EventRefused(f"Data Collector unreachable: {exc.__class__.__name__}") from exc
         if response.status_code != 200:
             raise EventRefused(
                 f"Data Collector answered HTTP {response.status_code}: {response.text[:300]}"
             )
-        return response.json()
+        return compact_records(response.json())
+
+    async def _searchable(self, client: httpx.AsyncClient, collection: str) -> list[str]:
+        try:
+            response = await client.get(f"collections/{collection}")
+            fields = response.json().get("searchable_fields") if response.is_success else None
+        except (httpx.HTTPError, ValueError):
+            return []
+        return [str(name) for name in fields] if isinstance(fields, list) else []
 
     # -- producers ------------------------------------------------------------
 
@@ -820,8 +867,11 @@ def build_dc_tools(collector: DataCollector, definition: AgentDefinition) -> lis
             Tool(
                 name="dc_query",
                 description=(
-                    "Search the Data Collector's records of one entity type. filter uses the "
-                    'collector\'s DSL, e.g. {"field": "payload.feed", "op": "eq", "value": "..."}.'
+                    "Search the Data Collector's records of one entity type, newest first. "
+                    "Entity types: "
+                    + (", ".join(sorted(collector.settings.collections)) or "none mapped")
+                    + '. filter is optional and exact only, e.g. {"field": "business", "op": '
+                    '"eq", "value": "Kremena Studio"}; without it you get the newest records.'
                 ),
                 parameters={
                     "type": "object",

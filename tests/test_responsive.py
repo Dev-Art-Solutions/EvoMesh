@@ -61,10 +61,25 @@ async def test_an_agent_remembers_what_it_said(tmp_path: Path) -> None:
         await console.route("/chat Reader")
         await console.route("the 20 headlines, please")
         conversation = environment.runtimes[agent.id]._context().conversation  # noqa: SLF001
-        assert conversation == [
+        # Each turn is dated: "human [06.12 16:30]".
+        assert [(who.split(" [")[0], text) for who, text in conversation] == [
             ("human", "the 20 headlines, please"),
             ("Reader", "Here are 20 headlines."),
         ]
+        await environment.stop()
+        # ...and it survives a restart: the conversation is on disk.
+        again = Environment(settings_for(tmp_path), {"ollama": MockProvider()})
+        await again.start()
+        try:
+            if agent.id not in again.runtimes:
+                await again.start_agent(agent.id, start_delay=3600)
+            kept = again.runtimes[agent.id]._context().conversation  # noqa: SLF001
+            assert [text for _, text in kept] == [
+                "the 20 headlines, please",
+                "Here are 20 headlines.",
+            ]
+        finally:
+            await again.stop()
     finally:
         await environment.stop()
 

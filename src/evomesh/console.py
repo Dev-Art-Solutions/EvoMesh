@@ -24,6 +24,7 @@ from evomesh.contracts import (
     Message,
     TelegramSettings,
 )
+from evomesh.conversation import say
 from evomesh.coordination import WorkStatus
 from evomesh.environment import Environment
 from evomesh.git import GitError, GitRepository
@@ -45,7 +46,8 @@ HELP = (
     """Commands:
   /help                         Show this help
   /status                       Environment and provider health
-  /agents                       Agents with desired status and live phase
+  /agents [agent]               Agents with desired status and live phase
+  /requests [agent] [n]         What was asked of whom, and how it went
   /skills [query]                Search installed skills by name or description
   /skill show <name>             Preview a skill's instructions
   /skill install <path-or-url-or-directory>  A SKILL.md, or a bundle with scripts beside it
@@ -296,7 +298,8 @@ class ConsoleChannel(OperationsCommands):
             try:
                 response = await self.environment.bus.receive("human", wait_seconds=300)
             except TimeoutError:
-                return f"Timed out waiting for {agent.name}."
+                language = self.environment.conversations.language(agent.slug)
+                return say(language, "timed_out", agent=agent.name)
         finally:
             desk.human_turn.pop(agent.id, None)
         return self._reply(agent, response.content)
@@ -399,7 +402,13 @@ class ConsoleChannel(OperationsCommands):
     def _command_agents(self, parts: list[str]) -> str:
         states = self.environment.runtime_states()
         rows: list[str] = []
-        for agent in self.environment.registry.all():
+        agents = self.environment.registry.all()
+        if len(parts) > 1:
+            # "/agents Marketing Auditor": that one. The name was ignored and
+            # the whole roster came back -- found live, a Manager asked three
+            # times for one agent, got everyone, and its job was capped.
+            agents = [self.environment.registry.get(" ".join(parts[1:]))]
+        for agent in agents:
             state = states[agent.id]
             detail = state.last_error or state.last_outcome
             muted = " (muted)" if agent.muted else ""
@@ -410,6 +419,19 @@ class ConsoleChannel(OperationsCommands):
                 f"    last: {detail or 'nothing yet'}"
             )
         return "\n".join(rows)
+
+    def _command_requests(self, parts: list[str]) -> str:
+        """/requests [agent] [n]: what was asked of whom, and how it went."""
+        ledger = self.environment.requests
+        limit = 20
+        if len(parts) > 1 and parts[-1].isdigit():
+            limit, parts = int(parts[-1]), parts[:-1]
+        if len(parts) > 1:
+            agent = self.environment.registry.get(" ".join(parts[1:]))
+            text = ledger.render(agent.id, agent.name, limit=limit)
+        else:
+            text = "\n".join(request.line() for request in ledger.latest(limit))
+        return text or "No requests yet."
 
     def _command_skills(self, parts: list[str]) -> str:
         query = " ".join(parts[1:])

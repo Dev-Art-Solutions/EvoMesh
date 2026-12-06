@@ -52,6 +52,15 @@ queued is safe even if the network is down.
 {"entity_type": "news_article", "filter": {"field": "payload.feed", "op": "eq", "value": "https://n.example/rss"}, "limit": 20}
 ```
 
+Filters are **exact only**: `"op": "eq"` with the whole value. There is no
+partial, prefix or case-insensitive match. To find a record by part of its
+name, query without a filter -- records come newest first -- and read them.
+A filter on a field the collection does not index is refused, and the
+refusal names the fields it does. Never tell anyone a record does not exist
+before an unfiltered query came back without it. `dc_query` names the entity
+types there are when you ask for one that is not; long values (a PDF in
+base64) come back as their size only.
+
 For counts and groupings over many records, ask the human to use the Data
 Collector's own analytics; do not page through thousands of rows here.
 

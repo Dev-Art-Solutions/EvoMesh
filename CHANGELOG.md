@@ -9,12 +9,20 @@ All notable changes to EvoMesh are documented in this file.
 - `data_collector.plain_batch`: send through `/records/batch`, many records per write and settled per item, instead of one create per event; the collector limits writes per key (30 a minute by default), which one-per-request cannot keep up with. A 429 ends the round instead of spending it.
 - A plain create (no upsert-batch) stores the payload fields at the top of the Data Collector record and the rest of the envelope under `dc_event`, so the collector's dashboard shows columns; `dc_query` maps `payload.x` filters onto it.
 - `data-keeper` agent template: the one agent that records into the Data Collector what a human asks it to keep, and answers from it. It starts with no grant; the news-cache import can be attributed to it (`producers.news_agent`) instead of NewsWatcher.
+- **Every conversation and every request is kept.** Each agent's conversation with its human is written to `workspace/agents/<slug>/conversation.jsonl` (the human's messages, the answers, the "I'm on it", the late answers and notes) and survives restarts; the agent reads it back, dated. Every request -- a human's to any agent, and every question or task one agent passes to another, with its parent -- goes to `workspace/requests.jsonl` with its progress and how it ended. The Manager sees its requests in every answer and in `task_status`; `/requests [agent] [n]` shows them.
+- **The conversation's language is the human's.** Detected from what they write (a bare link or "ok" changes nothing) and changed only by them; agents are told to keep it even when a tool or another agent answered in another language, questions the Manager passes on carry it, and the mesh's own lines (acknowledgements, late-answer headers, failures, task reports) are said in it -- Bulgarian and English for now.
+- A human hears within seconds that the work started (8 s, was 45 s), and Telegram shows "typing" at once. A message sent while the agent is still busy is answered right after, on their line, instead of being dropped.
+- A late answer says what it answers and when that was asked ("По въпроса ти от преди 3 дни, на 05.12 16:27 (...)"); a relayed one names the human's own question.
+- `dc_query` lists the entity types there are when given one that is not, names the filterable fields when a filter is refused, says that filters are exact only, and replaces very long values (a PDF in base64) with their size. `data.x` filters address the record like `payload.x`.
+- `/agents <agent>` shows that one agent.
 - `browser.keep_running`: the mesh starts the automation Chrome at boot and again whenever it has closed, so whatever runs inside it keeps working. `/browser stop` holds it down until `/browser start`; `/browser status` shows which.
 
 ### Fixed
 
 - An answer that outran another agent's `ask_agent` now goes back to the agent that asked; for the Manager, that means to the human on its line. It used to land in the answering agent's own inbox and was lost, so the Manager kept saying the work was still running after it had finished.
 - The Manager's report on a finished task no longer times out: `ask_agent` waited 210 s on a Manager that may take 280 s. A "still working" reply is no longer passed on as the report.
+- A tool that raises `KeyError` (a misspelt agent name in `mesh_command "/goals DataKeeper"`) answers with a refusal the model can fix instead of ending the whole job; agent names match without spaces, hyphens or case ("DataKeeper" is "Data Keeper").
+- A job that used tools and then stopped with an empty answer is asked once to write it from what its tools returned. Found live: an audit was finished at step 13 and the job ended 175 steps later with nothing, so the human heard "it ended without an answer" while the PDF sat on disk.
 - A PDF or other deliverable that an answer names by absolute path inside the agent's own workspace now also gets a `FILE:` line, so Telegram sends the file instead of the path. Answers are also told to name a file a tool produced, not only one they wrote with `document_write`.
 
 ## [0.10.0-alpha.1] - 2026-11-24

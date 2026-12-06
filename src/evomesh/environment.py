@@ -55,6 +55,15 @@ from evomesh.contracts import (
     Message,
     now_utc,
 )
+from evomesh.conversation import (
+    ANSWERED,
+    FAILED,
+    ConversationBook,
+    RequestLedger,
+    ago,
+    clip,
+    say,
+)
 from evomesh.coordination import (
     ASSISTANCE_CAPABILITY,
     DELEGATED_GOAL_KIND,
@@ -194,6 +203,10 @@ class Environment:
         self.browser = BrowserService(settings.browser, self.project_root)
         self.browser.on_pending = self._browser_waits
         self.browser.vision = self._browser_look
+        # What each agent and its human said, and who was asked what
+        # (conversation.py): on disk, so an answer starts from what happened.
+        self.conversations = ConversationBook(settings.workspace_path)
+        self.requests = RequestLedger(settings.workspace_path)
         # The human's point of contact's work and pending commands.
         self.manager = ManagerDesk(self)
         # Finished work is written up by the Manager itself, through the same
@@ -899,11 +912,30 @@ class Environment:
             except Exception:  # noqa: BLE001 - a broken channel never stops the mesh
                 logger.exception("A per-agent notification channel failed")
 
-    async def tell_human(self, agent_id: str, text: str) -> None:
+    async def tell_human(
+        self,
+        agent_id: str,
+        text: str,
+        *,
+        kind: str = "note",
+        request: str = "",
+        record: bool = True,
+    ) -> None:
         """A message from an agent to the human it is talking to, now, apart
         from its answer: on the agent's own line when it has one -- not
         echoed into the shared channel, where it is someone else's chatter --
-        and through announce() when it has none."""
+        and through announce() when it has none.
+
+        Written into the agent's conversation first: what it told the human
+        is what it said, and it has to be able to read that back."""
+        if record:
+            try:
+                agent = self.registry.get(agent_id)
+                self.conversations.record(
+                    agent.slug, agent.name, text, kind=kind, request=request
+                )
+            except KeyError:
+                pass
         listeners = list(self.agent_notifiers.get(agent_id, []))
         if not listeners:
             try:
@@ -1363,6 +1395,7 @@ class Environment:
             services=self._services,
             world_context=self._world_snapshot,
             announce=functools.partial(self.announce_agent, definition.id),
+            tell_human=functools.partial(self.tell_human, definition.id),
         )
         await runtime.start()
         self.runtimes[agent_id] = runtime
@@ -1612,7 +1645,7 @@ class Environment:
         return delegate
 
     def _make_ask_agent(
-        self, sender_id: str, *, wait_if_busy: bool = False
+        self, sender_id: str, *, wait_if_busy: bool = False, parent: str = ""
     ) -> Callable[[str, str], Awaitable[str]]:
         """A harness job's ``ask_agent`` tool, bound to the agent it runs for.
 
@@ -1646,6 +1679,17 @@ class Environment:
                 )
             reply_mailbox = f"ask:{uuid4()}"
             self.bus.register(reply_mailbox)
+            # Asked for a human: the answer comes back in their language, and
+            # the request it opens points at theirs (conversation.py).
+            metadata: dict[str, object] = {"reply_to": reply_mailbox}
+            if parent:
+                metadata["parent_request"] = parent
+            try:
+                sender = self.registry.get(sender_id)
+            except KeyError:
+                sender = None
+            if sender is not None and self.conversations.has_language(sender.slug):
+                metadata["language"] = self.conversations.language(sender.slug)
             # The asking job holds a worker while it waits, and the agent it
             # asks answers through a harness job of its own -- with one
             # priority worker, that answer queued behind the very job waiting
@@ -1666,7 +1710,7 @@ class Environment:
                         sender_id=sender_id,
                         recipient_id=target.id,
                         content=question,
-                        metadata={"reply_to": reply_mailbox},
+                        metadata=metadata,
                     )
                 )
                 # Past the asked agent's own reactive limit, so its "still
@@ -1868,7 +1912,9 @@ class Environment:
                 else ""
             ),
             scraping_timeout=self.settings.scraping.timeout_seconds,
-            ask_agent=self._make_ask_agent(job.agent_id) if acting else None,
+            ask_agent=self._make_ask_agent(job.agent_id, parent=job.request_id)
+            if acting
+            else None,
             delegate_work=self._make_delegate_work(job.agent_id) if acting else None,
             learn_skill=(
                 self._make_learn_skill(job.agent_id) if acting and can_learn_skills else None
@@ -1966,10 +2012,13 @@ class Environment:
         await self._publish_job_artifacts(job)
         if job.agent_id and job.to_human:
             await self._answer_late(job)
+            await self._take_follow_ups(job)
             return
         if job.agent_id and job.answer_to:
             await self._answer_asker(job)
+            await self._take_follow_ups(job)
             return
+        await self._take_follow_ups(job)
         if not job.agent_id or not job.notify:
             return
         if job.result is not None:
@@ -1989,13 +2038,44 @@ class Environment:
             agent = self.registry.get(job.agent_id)
         except KeyError:
             return
-        if job.result is not None and job.result.outcome == "answered":
-            text = strip_reasoning(job.result.answer) or "(no answer)"
+        language = self.conversations.language(agent.slug)
+        answered = job.result is not None and job.result.outcome == "answered"
+        if job.result is not None and answered:
+            text = strip_reasoning(job.result.answer).strip() or say(language, "no_answer")
         elif job.result is not None:
-            text = f"That did not finish ({job.result.outcome}): {job.result.detail}"
+            text = say(
+                language, "not_finished", outcome=job.result.outcome, detail=job.result.detail
+            )
         else:
-            text = f"That did not finish: {job.detail}"
-        await self.tell_human(agent.id, self.resolve_files(agent, text))
+            text = say(language, "not_finished", outcome="error", detail=job.detail)
+        text = self.resolve_files(agent, text)
+        request = self.requests.get(job.request_id)
+        if request is not None:
+            # A late answer says what it answers, and when that was asked: one
+            # arriving days later with no context reads as a non sequitur.
+            header = say(
+                language,
+                "late_header",
+                when=ago(request.opened_at, language),
+                question=clip(request.text, 120),
+            )
+            text = f"{header}\n{text}"
+            self.requests.close(request.id, ANSWERED if answered else FAILED, text)
+        await self.tell_human(agent.id, text, kind="late", request=job.request_id)
+
+    async def _take_follow_ups(self, job: HarnessJob) -> None:
+        """What the human wrote while this job ran: answered now, in order,
+        on their line -- not dropped with a "still working" reply."""
+        waiting, job.follow_ups = job.follow_ups, []
+        for message in waiting:
+            await self.send_message(
+                Message(
+                    sender_id="human",
+                    recipient_id=message.recipient_id,
+                    content=message.content,
+                    metadata={**message.metadata, "deferred": True},
+                )
+            )
 
     async def _answer_asker(self, job: HarnessJob) -> None:
         """The answer another agent's ask_agent stopped waiting for. A
@@ -2007,16 +2087,47 @@ class Environment:
             asker = self.registry.get(job.answer_to)
         except KeyError:
             return
-        if job.result is not None and job.result.outcome == "answered":
+        language = self.conversations.language(asker.slug)
+        answered = job.result is not None and job.result.outcome == "answered"
+        if job.result is not None and answered:
             said = strip_reasoning(job.result.answer).strip()
-            text = said or "(it ended without an answer -- ask it again)"
+            answered = bool(said)
+            text = said or say(language, "no_answer")
         elif job.result is not None:
-            text = f"it did not finish ({job.result.outcome}): {job.result.detail}"
+            text = say(
+                language,
+                "agent_not_finished",
+                outcome=job.result.outcome,
+                detail=job.result.detail,
+            )
         else:
-            text = f"it did not finish: {job.detail}"
+            text = say(language, "agent_not_finished", outcome="error", detail=job.detail)
         text = self.resolve_files(agent, text)
+        request = self.requests.get(job.request_id)
+        if request is not None:
+            self.requests.close(request.id, ANSWERED if answered else FAILED, text)
         if coordinates(asker):
-            await self.tell_human(asker.id, f"{agent.name}, on what I asked it earlier:\n{text}")
+            # What the human asked, not the coordinator's paraphrase of it:
+            # that is what they will recognise, hours later.
+            parent = self.requests.get(request.parent) if request is not None else None
+            asked = parent or request
+            header = (
+                say(
+                    language,
+                    "relay_header",
+                    agent=agent.name,
+                    when=ago(asked.opened_at, language),
+                    question=clip(asked.text, 120),
+                )
+                if asked is not None
+                else say(language, "relay_plain", agent=agent.name)
+            )
+            await self.tell_human(
+                asker.id,
+                f"{header}\n{text}",
+                kind="late",
+                request=asked.id if asked else "",
+            )
             return
         await self.send_message(
             Message(
@@ -2097,6 +2208,8 @@ class Environment:
             "improvements": self.improvements,
             "procedures": self.procedures,
             "ideas": self.ideas,
+            "conversations": self.conversations,
+            "requests": self.requests,
         }
 
     async def configure_agent_model(

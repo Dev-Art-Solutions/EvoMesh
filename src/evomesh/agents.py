@@ -31,6 +31,13 @@ from evomesh.contracts import (
     StepStatus,
     now_utc,
 )
+from evomesh.conversation import (
+    ANSWERED,
+    FAILED,
+    ConversationBook,
+    RequestLedger,
+    is_ack,
+)
 from evomesh.coordination import (
     DELEGATED_GOAL_KIND,
     Performative,
@@ -131,6 +138,11 @@ def _normalize_report_line(line: str) -> str:
     return line.strip()
 
 
+def _loose(name: str) -> str:
+    """A name with case, spaces, hyphens and underscores taken out."""
+    return re.sub(r"[\s_\-]+", "", name).lower()
+
+
 class AgentRegistry:
     def __init__(self) -> None:
         self._agents: dict[str, AgentDefinition] = {}
@@ -151,6 +163,14 @@ class AgentRegistry:
         for agent in self._agents.values():
             if agent.name.lower() == agent_id_or_name.lower():
                 return agent
+        # "DataKeeper", "data-keeper", "data_keeper" all mean "Data Keeper":
+        # found live, a Manager wrote the name without its space and the
+        # lookup failed. Only taken when exactly one agent matches.
+        wanted = _loose(agent_id_or_name)
+        if wanted:
+            loose = [agent for agent in self._agents.values() if _loose(agent.name) == wanted]
+            if len(loose) == 1:
+                return loose[0]
         raise KeyError(agent_id_or_name)
 
     def unregister(self, agent_id: str) -> None:
@@ -189,6 +209,9 @@ class AgentRuntime:
     # channel listening for one (Telegram today, the control port's pull-based
     # /notifications for the desktop Control Center) without a second path.
     announce: Callable[[str], Awaitable[None]] | None = None
+    # Environment.tell_human bound to this agent: the answer to a message the
+    # human sent while the agent was busy goes out on its line.
+    tell_human: Callable[..., Awaitable[None]] | None = None
     state: AgentRuntimeState = field(init=False)
     _tasks: list[asyncio.Task[None]] = field(default_factory=list, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
@@ -327,6 +350,7 @@ class AgentRuntime:
         if incoming.metadata.get("broadcast") and incoming.sender_id != "human":
             # Ambient chatter informs the next cycle; it does not deserve a reply.
             return
+        incoming = self._admit_request(incoming)
         async with self._lock:
             self.state.phase = AgentPhase.THINKING
             error = False
@@ -340,12 +364,27 @@ class AgentRuntime:
                 )
                 self.state.last_error = str(exc)
             self.state.phase = AgentPhase.ERROR if error else AgentPhase.IDLE
+        self._settle_request(incoming, response, error=error)
         if incoming.sender_id == "human":
             self._conversation = [
                 *self._conversation,
                 ("human", incoming.content),
                 (self.definition.name, response),
             ][-MAX_CONVERSATION:]
+            if (book := self._book()) is not None:
+                book.record(
+                    self.definition.slug,
+                    self.definition.name,
+                    response,
+                    kind="ack" if is_ack(response) else "answer",
+                    request=str(incoming.metadata.get("request_id") or ""),
+                )
+        if incoming.metadata.get("deferred") and self.tell_human is not None:
+            # A message held while the agent was busy: whoever sent it is no
+            # longer waiting on a reply mailbox, so the answer goes on its line.
+            # (Already in the conversation, recorded just above.)
+            await self.tell_human(response, record=False)
+            return
         outgoing = Message(
             sender_id=self.definition.id,
             # A plain message replies to its sender's own mailbox -- but that
@@ -365,6 +404,69 @@ class AgentRuntime:
         await self.bus.send(outgoing)
         if self.on_response:
             self.on_response(outgoing)
+
+    def _book(self) -> ConversationBook | None:
+        book = self.services().get("conversations")
+        return book if isinstance(book, ConversationBook) else None
+
+    def _ledger(self) -> RequestLedger | None:
+        ledger = self.services().get("requests")
+        return ledger if isinstance(ledger, RequestLedger) else None
+
+    def _admit_request(self, incoming: Message) -> Message:
+        """Write a human's message, or another agent's question, down as a
+        request before anything answers it -- and carry its id and the
+        conversation's language with the message, so whatever answers it,
+        however late, knows what it answers and in which language."""
+        book, ledger = self._book(), self._ledger()
+        metadata = dict(incoming.metadata)
+        slug = self.definition.slug
+        if incoming.sender_id == "human":
+            if book is not None:
+                if not metadata.get("deferred"):
+                    book.record(slug, "human", incoming.content, kind="human")
+                metadata.setdefault("language", book.language(slug))
+            if ledger is not None and not metadata.get("request_id"):
+                metadata["request_id"] = ledger.open(
+                    agent_id=self.definition.id,
+                    agent=self.definition.name,
+                    asker="human",
+                    text=incoming.content,
+                ).id
+        elif metadata.get("reply_to") and ledger is not None:
+            registry = self.services().get("registry")
+            try:
+                # Only an agent's question is a request; the desk asking the
+                # Manager to word a report is the Manager's own bookkeeping.
+                asker = (
+                    registry.get(incoming.sender_id).name
+                    if isinstance(registry, AgentRegistry)
+                    else incoming.sender_id
+                )
+            except KeyError:
+                return incoming
+            metadata["request_id"] = ledger.open(
+                agent_id=self.definition.id,
+                agent=self.definition.name,
+                asker=asker,
+                text=incoming.content,
+                parent=str(metadata.get("parent_request") or ""),
+            ).id
+        if metadata == incoming.metadata:
+            return incoming
+        return incoming.model_copy(update={"metadata": metadata})
+
+    def _settle_request(self, incoming: Message, response: str, *, error: bool) -> None:
+        ledger = self._ledger()
+        request_id = str(incoming.metadata.get("request_id") or "")
+        if ledger is None or not request_id:
+            return
+        if error:
+            ledger.close(request_id, FAILED, response)
+        elif is_ack(response):
+            ledger.progress(request_id, response)
+        else:
+            ledger.close(request_id, ANSWERED, response)
 
     async def _handle_acl(self, incoming: Message) -> bool:
         """Handle runtime coordination envelopes without language interpretation."""
@@ -1024,12 +1126,26 @@ class AgentRuntime:
             budget=self.budget,
             world=self.world_context(),
             inbox=list(self._inbox),
-            conversation=list(self._conversation),
+            conversation=self._conversation_turns(),
             services=self.services(),
             work=self._work_summary(),
             num_ctx=self.num_ctx,
             cognitive=self.cognitive,
         )
+
+    def _conversation_turns(self) -> list[tuple[str, str]]:
+        """The conversation from disk when there is a book -- dated, with the
+        late answers and notes the agent sent in between, and surviving a
+        restart -- else what this runtime heard itself. A human message being
+        answered right now is the question, not history, so a trailing one
+        is left out."""
+        book = self._book()
+        if book is None:
+            return list(self._conversation)
+        turns = book.turns(self.definition.slug, MAX_CONVERSATION + 1)
+        if turns and turns[-1].kind == "human":
+            turns = turns[:-1]
+        return book.render(turns[-MAX_CONVERSATION:])
 
     def _work_summary(self) -> str:
         """What this agent is doing right now, in the runtime's own words.

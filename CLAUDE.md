@@ -62,6 +62,7 @@ generations/     supervisor metadata and candidate workspaces (ignored)
 | `ops_commands.py` | `/reports`, `/wiki`, `/email`, `/dc`, `/mcp` — a ConsoleChannel mixin, so console.py stays readable |
 | `mail_client.py` | blocking IMAP/POP3 sessions and MIME parsing (stdlib only); always called through `asyncio.to_thread` |
 | `mail_service.py` | mail sync into SQLite, search, drafts, **approval** (rule 25), the mail tools per grant |
+| `conversation.py` | each agent's conversation with its human (`workspace/agents/<slug>/conversation.jsonl`), the request ledger (`workspace/requests.jsonl`), the conversation's language and the mesh's own phrases in it (`say`). **The language is the human's: detected from their messages, never changed by an agent**; a system line goes through `say`, never a model translation |
 | `datacollector.py` | the Data Collector outbox, its sync lane and the `dc_*` tools (rule 26); envelope = docs/integrations/data-collector-contract.md |
 | `backup.py` | `python -m evomesh.backup` -- an entry point, not imported by the mesh |
 

@@ -358,12 +358,21 @@ class TelegramChannel:
                 text = str(message.get("text", "")).strip()
                 if not text:
                     return
+                if not text.startswith("/") and chat_id in self._allowed:
+                    # "typing..." at once: the reply itself can take seconds.
+                    await self._typing(chat_id)
                 reply = await self._answer_idea_reply(chat_id, message, text)
                 if reply is None:
                     reply = await self._answer(chat_id, text)
         except (KeyError, ValueError, RuntimeError) as exc:
             reply = f"Error: {exc}"
         await self._deliver(chat_id, text, reply)
+
+    async def _typing(self, chat_id: int) -> None:
+        try:
+            await self._call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        except (httpx.HTTPError, TelegramError) as exc:
+            logger.debug("Telegram typing action failed: %s", exc)
 
     async def _deliver(self, chat_id: int, command: str, reply: str) -> None:
         if not reply:

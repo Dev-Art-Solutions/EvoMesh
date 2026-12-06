@@ -137,6 +137,18 @@ BUDGET_NOTE = (
     "read more afterwards if the edit is refused."
 )
 
+# Said once, when a job that used tools stops with no words at all. Found live
+# 2026-12-05: a Marketing Auditor job had the finished audit (score, PDF path)
+# from get_audit at step 13, wandered for 175 more steps, and ended on an empty
+# turn -- the Manager relayed "(it ended without an answer)" while the PDF sat
+# on disk, and for two hours every agent told the human it was not done.
+EMPTY_ANSWER_NOTE = (
+    "You stopped without writing an answer. Write it now, from what your tools "
+    "already returned above -- the result itself (figures, findings, and each "
+    "file as FILE: <path>), not a plan. Call no more tools unless something "
+    "essential is missing."
+)
+
 # Said once, after `edit` has been denied twice in a row for text that does
 # not exist in the file at all (not just stale or mis-indented). Two of those
 # back to back is not bad luck -- it is the model composing `old` from what it
@@ -403,6 +415,7 @@ class HarnessRunner:
         last_call = ""
         repeats = 0
         nudged = False
+        empty_nudged = False
         fabrications = 0
         fabrication_nudged = False
         seen: dict[str, str] = {}
@@ -477,6 +490,11 @@ class HarnessRunner:
                 if hint is not None:
                     messages.append(ChatMessage(role="assistant", content=turn.text))
                     messages.append(ChatMessage(role="user", content=hint))
+                    continue
+                if not turn.text.strip() and calls_made and not empty_nudged:
+                    empty_nudged = True
+                    self.session.record("empty", step=step)
+                    messages.append(ChatMessage(role="user", content=EMPTY_ANSWER_NOTE))
                     continue
                 answer = turn.text
                 if self._self_check_failed:

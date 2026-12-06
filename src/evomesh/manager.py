@@ -39,6 +39,15 @@ from pydantic import BaseModel, Field
 
 from evomesh.bdi import STILL_WORKING
 from evomesh.contracts import AgentDefinition, GoalStatus, Message
+from evomesh.conversation import (
+    ANSWERED,
+    CANCELLED,
+    DEFAULT_LANGUAGE,
+    FAILED,
+    LANGUAGE_NAMES,
+    is_ack,
+    say,
+)
 from evomesh.events import Event, EventType
 from evomesh.goal_manager import GoalManager
 from evomesh.harness_tools import Tool, ToolDenied
@@ -139,6 +148,7 @@ READ_ONLY: dict[str, set[str] | None] = {
     "/models": None,
     "/beliefs": None,
     "/goals": None,
+    "/requests": None,
     "/intentions": None,
     "/notifications": None,
     "/memory": None,
@@ -225,6 +235,8 @@ class TrackedTask(BaseModel):
     status: str = "running"  # running | done | failed | stalled | cancelled
     result: str = ""
     reported: bool = False
+    # Its line in the request ledger (conversation.RequestLedger).
+    request_id: str = ""
 
 
 @dataclass
@@ -381,6 +393,13 @@ class ManagerDesk:
             agent_name=target.name,
             goal_id=goal.id,
             request=text,
+            request_id=environment.requests.open(
+                agent_id=target.id,
+                agent=target.name,
+                asker=manager.name,
+                text=text,
+                kind="task",
+            ).id,
         )
         self.tasks.append(tracked)
         await self._save()
@@ -446,21 +465,46 @@ class ManagerDesk:
             task.status = "stalled"
             task.result = goal.last_error or "no progress"
             await self._save()
+            self.environment.requests.progress(task.request_id, f"stalled: {task.result}")
             await self._tell(
                 task,
-                f"⏸ {task.agent_name} is stuck on your task: {task.request}\n"
-                f"{task.result[:600]}\nIt will try again on its own; "
-                "say if I should drop it.",
+                "⏸ "
+                + say(
+                    self._language(task),
+                    "task_stalled",
+                    agent=task.agent_name,
+                    request=task.request,
+                    why=task.result[:600],
+                ),
             )
+
+    def _language(self, task: TrackedTask) -> str:
+        try:
+            manager = self.environment.registry.get(task.manager_id)
+        except KeyError:
+            return DEFAULT_LANGUAGE
+        return self.environment.conversations.language(manager.slug)
 
     async def _close(self, task: TrackedTask, status: str, result: str) -> None:
         task.status = status
         task.result = result
         await self._save()
+        language = self._language(task)
         icon = {"done": "✅", "failed": "❌"}.get(status, "◻")
         verb = {"done": "finished", "failed": "could not finish"}.get(status, "stopped")
-        body = await self._report(task, verb) or result.strip()[:1500] or "(it reported nothing)"
-        await self._tell(task, f"{icon} {task.agent_name} {verb}: {task.request[:200]}\n\n{body}")
+        phrase = {"done": "task_done", "failed": "task_failed"}.get(status, "task_stopped")
+        body = (
+            await self._report(task, verb)
+            or result.strip()[:1500]
+            or say(language, "nothing_reported")
+        )
+        self.environment.requests.close(
+            task.request_id,
+            {"done": ANSWERED, "failed": FAILED}.get(status, CANCELLED),
+            body,
+        )
+        headline = say(language, phrase, agent=task.agent_name, request=task.request[:200])
+        await self._tell(task, f"{icon} {headline}\n\n{body}")
 
     async def _report(self, task: TrackedTask, verb: str) -> str:
         """The Manager writes the message itself: an agent's closing summary
@@ -474,8 +518,10 @@ class ManagerDesk:
                     task.manager_id,
                     f"[task {task.id}] {task.agent_name} {verb} the work you gave it: "
                     f"{task.request}\nIts closing report:\n{task.result[:3000] or '(none)'}\n\n"
-                    "Write the message the human gets now: the result itself, in their "
-                    f"language. If the report only describes the result, ask_agent "
+                    "Write the message the human gets now: the result itself, in "
+                    f"{LANGUAGE_NAMES.get(self._language(task), 'English')} (the language "
+                    "of your conversation with them). If the report only describes the "
+                    f"result, ask_agent "
                     f"{task.agent_name} for the actual result first. If it failed, say why "
                     "and what you suggest. Keep every FILE: line of the report as it is "
                     "-- that is what hands the file to the human.",
@@ -484,7 +530,7 @@ class ManagerDesk:
         except Exception:  # noqa: BLE001 - the raw report still goes out
             logger.exception("the manager could not write task %s's report", task.id)
             return ""
-        if written.startswith(STILL_WORKING):
+        if written.startswith(STILL_WORKING) or is_ack(written):
             # Not a report: the raw result goes out now instead, and the
             # Manager's own late answer follows on its line.
             return ""
@@ -493,6 +539,15 @@ class ManagerDesk:
     async def _tell(self, task: TrackedTask, text: str) -> None:
         task.reported = True
         await self._save()
+        try:
+            manager = self.environment.registry.get(task.manager_id)
+            # What the human was told is part of the conversation: asked
+            # "what happened with the audit?", the Manager reads this back.
+            self.environment.conversations.record(
+                manager.slug, manager.name, text, kind="late", request=task.request_id
+            )
+        except KeyError:
+            pass
         await self.environment.announce_agent(task.manager_id, text)
 
     # -- repeats and stopping ----------------------------------------------
@@ -664,6 +719,14 @@ class ManagerDesk:
                 + (f" -> {' '.join(task.result.split())[:160]}" if task.result else "")
                 for task in done[:5]
             ]
+        try:
+            manager = self.environment.registry.get(manager_id)
+        except KeyError:
+            return lines
+        questions = self.environment.requests.render(manager.id, manager.name, limit=8)
+        if questions:
+            lines.append("Requests lately (the human's to you, and your questions to others):")
+            lines.append(questions)
         return lines
 
     def _name(self, agent_id: str | None) -> str:
