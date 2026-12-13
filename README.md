@@ -551,6 +551,8 @@ Setup on Windows takes three steps: run `scripts\install-chrome-bridge.ps1`, run
 
 When something has to keep working inside that Chrome with nobody watching (an extension that collects leads, say), set `browser.keep_running: true`. The mesh then starts the automation Chrome when it boots, and starts it again within `browser.keep_running_check_seconds` (60) whenever it has closed or crashed. `/browser stop` holds it down, across restarts too, until `/browser start`.
 
+A program on the same machine can also tell you something through the mesh: it writes a UTF-8 file into `.runtime/notices/`, renames it to `.txt`, and the mesh announces the text (on Telegram too) and deletes the file. The LeadCollector does this when it pauses its campaigns after many failed searches (`LEADCOLLECTOR_NOTICE_DIR`).
+
 A job works through observable steps. A `snapshot` returns the URL, a window of visible text, numbered elements with refs, links, forms, alerts and any CAPTCHA. Actions target an element by ref, or by `{"role": "button", "name": "Search"}`, label, placeholder, text or CSS. An ambiguous, hidden, disabled, covered or stale target is an error, never a guess. Waits are bounded. Every result says `success` or gives an error code.
 
 ```json

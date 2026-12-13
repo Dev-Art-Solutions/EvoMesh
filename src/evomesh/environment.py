@@ -116,6 +116,7 @@ from evomesh.models import (
     OllamaProvider,
     OpenAICompatibleProvider,
 )
+from evomesh.notices import watch_notices
 from evomesh.permissions import FilesystemPolicy
 from evomesh.procedure_host import ProcedureLearning, build_procedure_service
 from evomesh.procedure_runtime import occurrence_id
@@ -220,6 +221,7 @@ class Environment:
         self.manager.report = self._make_ask_agent("manager-desk", wait_if_busy=True)
         self._browser_tasks: set[asyncio.Task[None]] = set()
         self._browser_keeper: asyncio.Task[None] | None = None
+        self._notice_watch: asyncio.Task[None] | None = None
         # learn_skill/patch_skill calls awaiting /learn approve|reject when
         # HarnessSettings.skill_write_approval is on. In-memory only, same
         # non-durability the harness queue's own jobs already accept.
@@ -1127,6 +1129,10 @@ class Environment:
                 self.browser.keep_running(self.announce), name="evomesh-browser-keeper"
             )
         if start_agent_loops:
+            self._notice_watch = asyncio.create_task(
+                watch_notices(self.project_root / ".runtime" / "notices", self.announce),
+                name="evomesh-notices",
+            )
             await self.start_all()
         await self.refresh_world()
         self.health_state = HealthState.READY
@@ -1279,6 +1285,9 @@ class Environment:
             # The Chrome itself stays up across a restart; only the check stops.
             self._browser_keeper.cancel()
             self._browser_keeper = None
+        if self._notice_watch is not None:
+            self._notice_watch.cancel()
+            self._notice_watch = None
         # After the workers, not before: no in-flight harness job should
         # still be mid call_tool() on an MCP connection this is about to
         # close (see mcp_client.py's own docstring on why this matters --

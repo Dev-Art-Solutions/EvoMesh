@@ -4,6 +4,10 @@ All notable changes to EvoMesh are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Another program on the same machine can tell the human something: a UTF-8 `.txt` file in `.runtime/notices/` is announced on every listening channel and deleted. The LeadCollector uses it when it pauses its campaigns.
+
 ## [0.11.0-alpha.1] - 2026-12-06
 
 Agents that remember what you asked them and what they told you, answer within seconds in your own language, and say what a late answer is about -- plus agents that collect leads, audit websites and keep what you ask them to keep in your Data Collector.
